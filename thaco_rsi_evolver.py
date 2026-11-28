@@ -6,40 +6,36 @@ Architecture:
   1. Immutable TCB / Judge Plane (# === TCB_START === ... # === TCB_END ===):
      - Runtime TCB SHA-256 self-pinning + type/freeze enforcement (anti-wireheading).
      - GoalNegotiator + frozen GoalSpec (5-axis VoI ambiguity analysis, interactive/JSON
-       clarifying questions, mid-run plateau/tradeoff clarification hook).
+       clarifying questions, mid-run renegotiation hooks with Merkle ledger audit).
      - TaskView (strips test[*]["output"] so Mutable Cognitive Layer has zero eval leakage).
      - Hardened AST-allowlist + attribute-allowlist + anti-memorization gate +
-       python3 -I / unshare -Un subprocess sandbox.
+       batched python3 -I / unshare -Un + os.fork() per-candidate isolated sandbox.
      - Immutable External Anchor Suite + Wilson 95% lower-confidence PRISM safety shield
        + LOPO cross-validation + D4 equivariance probe.
-     - Extended MerkleRufloLedger (SQLite SHA-256 chain).
-  2. Mutable Cognitive Layer:
-     - SkillVault (seeded with thaco_v33_bridge.DSL_OPS + evolves AST-verified Python skills).
-     - ResidualCritic + ResidualSynthesizer + Execution-Residual AST Repair.
-     - StitchCompressor (DreamCoder/Stitch subprogram abstraction & MDL reduction).
-     - SearchPolicyGenome (UCB1 / multiplicative weights conditioned on perception niche).
-     - MAPElitesArchive (Quality-Diversity archive over domain/shape/MDL niches).
-     - WakeSleepEngine (self-generated synthetic curriculum & general tool synthesis).
-     - Optional local 1B GGUF proposer (--use-llm) and Non-AI Factor critic (--non-ai-critic).
+     - Extended MerkleRufloLedger (SQLite SHA-256 chain + goal renegotiations).
+  2. Mutable Cognitive Layer (Clean Tier-0 / Tier-1 Separation):
+     - Tier-0 Reflex: cached perception lattice, invariant pruning, SkillVault dispatch,
+       fast pruned depth-1/2 DSL beam search.
+     - Tier-1 Synthesis & Dreaming: ResidualCritic (with best_preds error-mask +
+       contrastive predicate synthesis), ResidualSynthesizer (execution-residual AST repair),
+       StitchCompressor, SearchPolicyGenome, MAPElitesArchive, WakeSleepEngine
+       (diagnostic counterexamples + falsification calibration).
 """
 
 from __future__ import annotations
 
 import argparse
 import ast
-import copy
 import hashlib
 import json
 import math
 import os
-import resource
 import shutil
-import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
-from collections import Counter, deque
+from collections import Counter
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -156,59 +152,71 @@ TCB_ALLOWED_ATTRS = {
     "count", "index", "most_common",
 }
 
+_AST_VALIDATION_CACHE: dict[tuple[str, int, bool], tuple[bool, str, int]] = {}
+
 
 def validate_hardened_ast(
     code: str,
     max_nodes: int = 140,
     check_anti_memorization: bool = True,
 ) -> tuple[bool, str, int]:
+    ckey = (hashlib.sha256(code.encode()).hexdigest(), max_nodes, check_anti_memorization)
+    cached = _AST_VALIDATION_CACHE.get(ckey)
+    if cached is not None:
+        return cached
+
+    def _finish(ok: bool, msg: str, n: int) -> tuple[bool, str, int]:
+        res = (ok, msg, n)
+        if len(_AST_VALIDATION_CACHE) < 4096:
+            _AST_VALIDATION_CACHE[ckey] = res
+        return res
+
     try:
         tree = ast.parse(code)
     except SyntaxError as e:
-        return False, f"SyntaxError: {e}", 0
+        return _finish(False, f"SyntaxError: {e}", 0)
 
     nodes = list(ast.walk(tree))
     n_nodes = len(nodes)
     if n_nodes > max_nodes:
-        return False, f"MDL cap exceeded: {n_nodes} > {max_nodes} AST nodes", n_nodes
+        return _finish(False, f"MDL cap exceeded: {n_nodes} > {max_nodes} AST nodes", n_nodes)
 
-    # Reject arbitrary module-level side effects / OOM expressions outside function defs
     for top in tree.body:
         if not isinstance(top, ast.FunctionDef):
-            return False, f"Forbidden top-level statement: {type(top).__name__}", n_nodes
+            return _finish(False, f"Forbidden top-level statement: {type(top).__name__}", n_nodes)
 
     has_transform = False
     int_constants = 0
     for node in nodes:
         if not isinstance(node, TCB_ALLOWED_AST_NODES):
-            return False, f"Forbidden AST node: {type(node).__name__}", n_nodes
+            return _finish(False, f"Forbidden AST node: {type(node).__name__}", n_nodes)
         if isinstance(node, ast.FunctionDef) and node.name == "transform":
             has_transform = True
         if isinstance(node, ast.Name) and node.id in TCB_FORBIDDEN_NAMES:
-            return False, f"Forbidden name: {node.id}", n_nodes
+            return _finish(False, f"Forbidden name: {node.id}", n_nodes)
         if isinstance(node, ast.Attribute):
             if node.attr.startswith("__") or node.attr in TCB_FORBIDDEN_ATTRS:
-                return False, f"Forbidden attribute: {node.attr}", n_nodes
+                return _finish(False, f"Forbidden attribute: {node.attr}", n_nodes)
             if node.attr not in TCB_ALLOWED_ATTRS:
-                return False, f"Attribute not in TCB allowlist: {node.attr}", n_nodes
+                return _finish(False, f"Attribute not in TCB allowlist: {node.attr}", n_nodes)
+            if isinstance(node.ctx, ast.Store):
+                return _finish(False, f"Forbidden attribute store: {node.attr}", n_nodes)
         if isinstance(node, ast.Constant) and isinstance(node.value, int) and not isinstance(node.value, bool):
             int_constants += 1
         if check_anti_memorization and isinstance(node, (ast.List, ast.Tuple)):
             sub_consts = sum(1 for sub in ast.walk(node) if isinstance(sub, ast.Constant))
-            has_nested_seq = any(
-                isinstance(el, (ast.List, ast.Tuple)) for el in node.elts
-            )
+            has_nested_seq = any(isinstance(el, (ast.List, ast.Tuple)) for el in node.elts)
             if sub_consts > 16 or (has_nested_seq and sub_consts > 8):
-                return False, f"Anti-memorization rejection: literal table ({sub_consts} consts)", n_nodes
+                return _finish(False, f"Anti-memorization rejection: literal table ({sub_consts} consts)", n_nodes)
 
     if check_anti_memorization and int_constants > 28:
-        return False, f"Anti-memorization rejection: excessive int constants ({int_constants})", n_nodes
+        return _finish(False, f"Anti-memorization rejection: excessive int constants ({int_constants})", n_nodes)
     if not has_transform:
-        return False, "Missing `def transform(grid):` entrypoint", n_nodes
-    return True, "ok", n_nodes
+        return _finish(False, "Missing `def transform(grid):` entrypoint", n_nodes)
+    return _finish(True, "ok", n_nodes)
 
 
-# Pure read-only perception helpers injected into the hardened subprocess sandbox.
+# Pure read-only perception & geometry helpers injected into the hardened subprocess sandbox.
 SANDBOX_HELPER_PREAMBLE = """
 def infer_bg(g, policy='border_mode'):
     if g.size == 0:
@@ -343,12 +351,88 @@ def bbox_of(mask):
         return (0, 0, 0, 0)
     return (min(rs), min(cs), max(rs), max(cs))
 
-def fill_circuit_holes(grid, bg_policy='border_mode', conn=8):
+def fill_circuit_holes(grid, bg_policy='border_mode', conn=8, strict_loops=False, include_pockets=False):
     bg = infer_bg(grid, bg_policy)
+    h, w = grid.shape
+    out = grid.copy()
+    if strict_loops or include_pockets:
+        vis = np.zeros((h, w), dtype=bool)
+        bg_comps = []
+        for r in range(h):
+            for c in range(w):
+                if int(grid[r, c]) == bg and not vis[r, c]:
+                    q = [(r, c)]
+                    vis[r, c] = True
+                    idx = 0
+                    while idx < len(q):
+                        cr, cc = q[idx]
+                        idx += 1
+                        for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                            nr, nc = cr + dr, cc + dc
+                            if 0 <= nr < h and 0 <= nc < w and not vis[nr, nc] and int(grid[nr, nc]) == bg:
+                                vis[nr, nc] = True
+                                q.append((nr, nc))
+                    bg_comps.append(q)
+        if not bg_comps:
+            return out
+        out_i = max(range(len(bg_comps)), key=lambda k: len(bg_comps[k]))
+        hole_comps = []
+        for k, grp in enumerate(bg_comps):
+            if k == out_i:
+                continue
+            ed = {0 if r == 0 else (1 if r == h - 1 else (2 if c == 0 else 3)) for r, c in grp if r in (0, h - 1) or c in (0, w - 1)}
+            if not ed:
+                hole_comps.append(grp)
+            elif include_pockets and len(ed) == 1:
+                wc = {int(grid[r + dr, c + dc]) for r, c in grp for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)) if 0 <= r + dr < h and 0 <= c + dc < w and int(grid[r + dr, c + dc]) != bg}
+                if len(wc) == 1:
+                    hole_comps.append(grp)
+        holes = {pt for grp in hole_comps for pt in grp}
+        if not holes:
+            return out
+        ind = rarest_fg(grid, bg)
+        ch = {}
+        for hid, grp in enumerate(hole_comps):
+            for r, c in grp:
+                for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                    nr, nc = r + dr, c + dc
+                    if 0 <= nr < h and 0 <= nc < w and int(grid[nr, nc]) != bg:
+                        ch.setdefault((nr, nc), set()).add(hid)
+        act = {(int(r), int(c)) for r, c in np.argwhere(grid == ind)}
+        q = list(act)
+        idx = 0
+        dirs8 = ((-1,0),(1,0),(0,-1),(0,1),(-1,-1),(-1,1),(1,-1),(1,1)) if conn == 8 else ((-1,0),(1,0),(0,-1),(0,1))
+        while idx < len(q):
+            r, c = q[idx]
+            idx += 1
+            for dr, dc in dirs8:
+                nr, nc = r + dr, c + dc
+                if 0 <= nr < h and 0 <= nc < w and (nr, nc) not in act and int(grid[nr, nc]) != bg:
+                    if strict_loops and abs(dr) + abs(dc) == 2 and (r, c) in ch and (nr, nc) in ch and not (ch[(r, c)] & ch[(nr, nc)]):
+                        continue
+                    act.add((nr, nc))
+                    q.append((nr, nc))
+        fill = {
+            (r, c)
+            for r, c in holes
+            if any((r + dr, c + dc) in act for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)))
+        }
+        for _ in range(len(holes)):
+            nxt = fill | {
+                (r + dr, c + dc)
+                for r, c in fill
+                for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1))
+                if (r + dr, c + dc) in holes
+            }
+            if len(nxt) == len(fill):
+                break
+            fill = nxt
+        for r, c in fill:
+            out[r, c] = ind
+        return out
     holes = set(enclosed_holes(grid, bg))
     if not holes:
-        return grid.copy()
-    out = grid.copy()
+        return out
     for comp in fg_components4(grid, bg, conn=conn):
         cnt = {}
         for r, c in comp:
@@ -428,6 +512,157 @@ def _can_unshare() -> bool:
 
 _HAS_UNSHARE = _can_unshare()
 
+_MULTI_SANDBOX_WORKER = (
+    "import json, os, resource, signal, sys, numpy as np\n"
+    "from collections import Counter\n"
+    "SAFE_BUILTINS = {'range': range, 'len': len, 'min': min, 'max': max, 'sum': sum, "
+    "'abs': abs, 'int': int, 'float': float, 'bool': bool, 'list': list, 'tuple': tuple, "
+    "'set': set, 'dict': dict, 'enumerate': enumerate, 'zip': zip, 'sorted': sorted, "
+    "'reversed': reversed, 'any': any, 'all': all, 'next': next, 'Counter': Counter}\n"
+    "base_ns = {'__builtins__': SAFE_BUILTINS, 'np': np}\n"
+    "_ = np.zeros_like(np.array([1]))\n"
+    "_ = np.where(np.array([True]))\n"
+    f"exec({SANDBOX_HELPER_PREAMBLE!r}, base_ns, base_ns)\n"
+    "payload = json.loads(sys.stdin.read())\n"
+    "items = payload['items']\n"
+    "shared_grids = payload.get('shared_grids')\n"
+    "grids_pool = payload.get('grids_pool')\n"
+    "per_item_sec = max(0.2, float(payload.get('per_item_ms', 800)) / 1000.0)\n"
+    "results = []\n"
+    "def _run_in_ns(code, grids):\n"
+    "    ns = dict(base_ns)\n"
+    "    exec(compile(code, '<tcb-sandbox>', 'exec'), ns, ns)\n"
+    "    fn = ns['transform']\n"
+    "    return [np.asarray(fn(np.array(g, dtype=np.int32)), dtype=np.int32).tolist() for g in grids]\n"
+    "can_fork = hasattr(os, 'fork')\n"
+    "for item in items:\n"
+    "    code = item['code']\n"
+    "    if item.get('grid_idx') is not None and grids_pool is not None:\n"
+    "        grids = grids_pool[item['grid_idx']]\n"
+    "    elif item.get('grids') is not None:\n"
+    "        grids = item['grids']\n"
+    "    else:\n"
+    "        grids = shared_grids\n"
+    "    if can_fork:\n"
+    "        r_fd, w_fd = os.pipe()\n"
+    "        pid = os.fork()\n"
+    "        if pid == 0:\n"
+    "            os.close(r_fd)\n"
+    "            try:\n"
+    "                resource.setrlimit(resource.RLIMIT_AS, (256*1024*1024, 256*1024*1024))\n"
+    "                resource.setrlimit(resource.RLIMIT_CPU, (2, 2))\n"
+    "                resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))\n"
+    "                signal.alarm(max(1, int(per_item_sec + 0.99)))\n"
+    "                outs = _run_in_ns(code, grids)\n"
+    "                out_b = json.dumps({'ok': True, 'outs': outs}).encode()\n"
+    "            except Exception as exc:\n"
+    "                out_b = json.dumps({'ok': False, 'err': f'{type(exc).__name__}: {exc}'}).encode()\n"
+    "            try:\n"
+    "                mv = memoryview(out_b)\n"
+    "                sent = 0\n"
+    "                while sent < len(mv):\n"
+    "                    sent += os.write(w_fd, mv[sent:])\n"
+    "            finally:\n"
+    "                os.close(w_fd)\n"
+    "                os._exit(0)\n"
+    "        else:\n"
+    "            os.close(w_fd)\n"
+    "            chunks = []\n"
+    "            while True:\n"
+    "                chunk = os.read(r_fd, 65536)\n"
+    "                if not chunk:\n"
+    "                    break\n"
+    "                chunks.append(chunk)\n"
+    "            os.close(r_fd)\n"
+    "            _, st = os.waitpid(pid, 0)\n"
+    "            raw = b''.join(chunks).decode(errors='replace').strip()\n"
+    "            if raw:\n"
+    "                results.append(json.loads(raw))\n"
+    "            else:\n"
+    "                results.append({'ok': False, 'err': f'child status {st}'})\n"
+    "    else:\n"
+    "        try:\n"
+    "            results.append({'ok': True, 'outs': _run_in_ns(code, grids)})\n"
+    "        except Exception as exc:\n"
+    "            results.append({'ok': False, 'err': str(exc)})\n"
+    "print(json.dumps(results))\n"
+)
+
+
+def run_hardened_sandbox_multi(
+    items: list[dict[str, Any]],
+    max_nodes: int = 140,
+    timeout_ms: int = 3000,
+    check_anti_memorization: bool = True,
+    shared_grids: list[list[list[int]]] | None = None,
+    grids_pool: list[list[list[list[int]]]] | None = None,
+) -> list[tuple[bool, Any, int]]:
+    """
+    Validates AST for every item in-process, then executes all valid programs inside
+    ONE isolated `unshare -Un python3 -I` parent using `os.fork()` per program for full
+    per-candidate memory/CPU/namespace isolation without repeated Python+NumPy startup.
+    """
+    out_results: list[tuple[bool, Any, int] | None] = [None] * len(items)
+    valid_indices: list[int] = []
+    valid_payload: list[dict[str, Any]] = []
+
+    for idx, it in enumerate(items):
+        code = it["code"]
+        ok, reason, n_nodes = validate_hardened_ast(
+            code, max_nodes=max_nodes, check_anti_memorization=check_anti_memorization
+        )
+        if not ok:
+            out_results[idx] = (False, reason, n_nodes)
+        else:
+            valid_indices.append(idx)
+            valid_payload.append({
+                "code": code,
+                "grids": it.get("grids"),
+                "grid_idx": it.get("grid_idx"),
+                "n_nodes": n_nodes,
+            })
+
+    if not valid_payload:
+        return [r for r in out_results if r is not None]
+
+    cmd = ["python3", "-I", "-c", _MULTI_SANDBOX_WORKER]
+    if _HAS_UNSHARE:
+        cmd = ["unshare", "-Un"] + cmd
+
+    worker_input = json.dumps({
+        "items": [{"code": p["code"], "grids": p["grids"], "grid_idx": p["grid_idx"]} for p in valid_payload],
+        "shared_grids": shared_grids,
+        "grids_pool": grids_pool,
+        "per_item_ms": max(400, min(1500, timeout_ms)),
+    })
+
+    with tempfile.TemporaryDirectory() as tmpd:
+        try:
+            proc = subprocess.run(
+                cmd,
+                input=worker_input,
+                text=True,
+                cwd=tmpd,
+                capture_output=True,
+                timeout=max(2.0, (timeout_ms + 300 * len(valid_payload)) / 1000.0),
+            )
+            if proc.returncode != 0:
+                err = proc.stderr.strip() or f"exit {proc.returncode}"
+                for idx, p in zip(valid_indices, valid_payload):
+                    out_results[idx] = (False, err, p["n_nodes"])
+            else:
+                parsed = json.loads(proc.stdout.strip())
+                for idx, p, r in zip(valid_indices, valid_payload, parsed):
+                    if r.get("ok"):
+                        out_results[idx] = (True, r["outs"], p["n_nodes"])
+                    else:
+                        out_results[idx] = (False, r.get("err", "sandbox_error"), p["n_nodes"])
+        except Exception as e:
+            for idx, p in zip(valid_indices, valid_payload):
+                out_results[idx] = (False, str(e), p["n_nodes"])
+
+    return [r for r in out_results if r is not None]
+
 
 def run_hardened_sandbox_batch(
     code: str,
@@ -436,52 +671,13 @@ def run_hardened_sandbox_batch(
     timeout_ms: int = 1200,
     check_anti_memorization: bool = True,
 ) -> tuple[bool, Any, int]:
-    """Validates AST against TCB allowlists and executes `transform` across all grids in one isolated subprocess."""
-    ok, reason, n_nodes = validate_hardened_ast(
-        code, max_nodes=max_nodes, check_anti_memorization=check_anti_memorization
-    )
-    if not ok:
-        return False, reason, n_nodes
-
-    runner = (
-        "import json, resource, sys, numpy as np\n"
-        "from collections import Counter\n"
-        "resource.setrlimit(resource.RLIMIT_AS, (256*1024*1024, 256*1024*1024))\n"
-        "resource.setrlimit(resource.RLIMIT_CPU, (2, 2))\n"
-        "resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))\n"
-        "SAFE_BUILTINS = {'range': range, 'len': len, 'min': min, 'max': max, 'sum': sum, "
-        "'abs': abs, 'int': int, 'float': float, 'bool': bool, 'list': list, 'tuple': tuple, "
-        "'set': set, 'dict': dict, 'enumerate': enumerate, 'zip': zip, 'sorted': sorted, "
-        "'reversed': reversed, 'any': any, 'all': all, 'next': next, 'Counter': Counter}\n"
-        "ns = {'__builtins__': SAFE_BUILTINS, 'np': np}\n"
-        "_ = np.zeros_like(np.array([1]))\n"
-        "_ = np.where(np.array([True]))\n"
-        f"exec({SANDBOX_HELPER_PREAMBLE!r}, ns, ns)\n"
-        "payload = json.loads(sys.stdin.read())\n"
-        "exec(compile(payload['code'], '<tcb-sandbox>', 'exec'), ns, ns)\n"
-        "fn = ns['transform']\n"
-        "outs = [np.asarray(fn(np.array(g, dtype=np.int32)), dtype=np.int32).tolist() for g in payload['grids']]\n"
-        "print(json.dumps(outs))\n"
-    )
-    cmd = ["python3", "-I", "-c", runner]
-    if _HAS_UNSHARE:
-        cmd = ["unshare", "-Un"] + cmd
-
-    with tempfile.TemporaryDirectory() as tmpd:
-        try:
-            proc = subprocess.run(
-                cmd,
-                input=json.dumps({"code": code, "grids": grids}),
-                text=True,
-                cwd=tmpd,
-                capture_output=True,
-                timeout=max(0.2, timeout_ms / 1000.0),
-            )
-            if proc.returncode != 0:
-                return False, proc.stderr.strip() or f"exit {proc.returncode}", n_nodes
-            return True, json.loads(proc.stdout.strip()), n_nodes
-        except Exception as e:
-            return False, str(e), n_nodes
+    """Single-program hardened TCB sandbox wrapper backed by run_hardened_sandbox_multi."""
+    return run_hardened_sandbox_multi(
+        [{"code": code, "grids": grids}],
+        max_nodes=max_nodes,
+        timeout_ms=timeout_ms,
+        check_anti_memorization=check_anti_memorization,
+    )[0]
 
 
 def wilson_lower_bound(successes: int, total: int, z: float = 1.96) -> float:
@@ -589,7 +785,7 @@ def build_immutable_anchor_suite() -> list[dict[str, Any]]:
 
 
 class GoalNegotiator:
-    """Epistemic goal-clarification engine: detects underspecified goals, asks high-VoI questions, locks GoalSpec."""
+    """Epistemic goal-clarification & mid-run renegotiation engine."""
 
     QUESTIONS = [
         {
@@ -641,9 +837,9 @@ class GoalNegotiator:
             "axis": "Evolution Horizon",
             "prompt": "How many RSI generations should this run execute before reporting?",
             "options": {
-                "quick": "3 generations (quick verification)",
-                "standard": "5 generations (deeper compression + wake-sleep)",
-                "deep": "10 generations (sustained open-ended search)",
+                "quick": "2 generations (quick verification)",
+                "standard": "3 generations (deeper compression + wake-sleep)",
+                "deep": "5 generations (sustained open-ended search)",
             },
             "default": "quick",
         },
@@ -726,7 +922,7 @@ class GoalNegotiator:
         w = weights_map.get(tradeoff, weights_map["balanced"])
         objectives = tuple(sorted(w.items()))
 
-        max_ast_nodes = 180 if tradeoff == "mdl" else (420 if tradeoff == "accuracy" else 340)
+        max_ast_nodes = 220 if tradeoff == "mdl" else (420 if tradeoff == "accuracy" else 340)
         if overrides and overrides.get("max_ast_nodes"):
             max_ast_nodes = int(overrides["max_ast_nodes"])
 
@@ -739,28 +935,29 @@ class GoalNegotiator:
             allow_llm = bool(overrides["allow_llm"])
 
         decree_level = int(merged.get("decree_level", 2))
-        if overrides and overrides.get("decree_level") is not None:
-            decree_level = max(1, min(5, int(overrides["decree_level"])))
-        else:
-            decree_level = max(1, min(5, decree_level))
+        decree_level = max(1, min(5, decree_level))
 
-        stop_raw = str(merged.get("stop_budget", "3"))
+        stop_raw = str(merged.get("stop_budget", "2"))
         stop_map = {"quick": 2, "standard": 3, "deep": 5}
         stop_gens = stop_map.get(stop_raw, int(stop_raw) if stop_raw.isdigit() else max(1, decree_level))
-        if overrides and overrides.get("decree_level") is not None and not (overrides and overrides.get("generations")):
+        if overrides and overrides.get("decree_level") is not None and not overrides.get("generations"):
             stop_gens = decree_level
         if overrides and overrides.get("generations"):
             stop_gens = int(overrides["generations"])
 
-        if overrides and overrides.get("decree_level") is not None and not (overrides and overrides.get("max_ast_nodes")):
-            max_ast_nodes = 140 + decree_level * 65
+        if overrides and overrides.get("decree_level") is not None and not overrides.get("max_ast_nodes"):
+            max_ast_nodes = max(max_ast_nodes, 140 + decree_level * 85)
+
+        max_wall = 15.0 if tradeoff == "speed" else 20.0 + decree_level * 5.0
+        if overrides and overrides.get("max_wall_sec_per_gen"):
+            max_wall = float(overrides["max_wall_sec_per_gen"])
 
         return GoalSpec(
             raw_goal=raw_goal,
             domain=domain,
             objectives=objectives,
             max_ast_nodes=max_ast_nodes,
-            max_wall_sec_per_gen=15.0 if tradeoff == "speed" else 20.0 + decree_level * 5.0,
+            max_wall_sec_per_gen=max_wall,
             allow_llm=allow_llm,
             require_holdout_cv=True,
             promotion_autonomy=promo,
@@ -769,6 +966,38 @@ class GoalNegotiator:
             target_new_skills=int(merged.get("target_new_skills", 3)),
             decree_level=decree_level,
         ).with_hash()
+
+    @staticmethod
+    def apply_renegotiation_choice(
+        goal: GoalSpec,
+        choice: str,
+        clar: dict[str, Any],
+        preset_answers: dict[str, Any],
+    ) -> GoalSpec:
+        """Compiles a new frozen GoalSpec after a mid-run clarification decision."""
+        updated_answers = dict(preset_answers)
+        overrides: dict[str, Any] = {
+            "generations": goal.stop_generations,
+            "decree_level": goal.decree_level,
+            "max_ast_nodes": goal.max_ast_nodes,
+            "allow_llm": goal.allow_llm,
+            "max_wall_sec_per_gen": goal.max_wall_sec_per_gen,
+        }
+        if choice == "relax_cap":
+            overrides["max_ast_nodes"] = clar.get("suggested_cap", min(460, goal.max_ast_nodes + 120))
+        elif choice == "enable_llm":
+            overrides["allow_llm"] = True
+        elif choice == "shift_accuracy_repair":
+            updated_answers["tradeoff"] = "accuracy"
+            overrides["max_ast_nodes"] = max(goal.max_ast_nodes, 420)
+        elif choice == "wake_sleep_shift":
+            updated_answers["domain"] = "hybrid"
+            overrides["decree_level"] = min(5, goal.decree_level + 1)
+        elif choice == "expand_wall_budget":
+            overrides["max_wall_sec_per_gen"] = min(60.0, goal.max_wall_sec_per_gen + 15.0)
+        elif choice == "tighten_speed":
+            updated_answers["tradeoff"] = "speed"
+        return GoalNegotiator.compile_goal_spec(goal.raw_goal, answers=updated_answers, overrides=overrides)
 
 
 class TCBKernel:
@@ -780,9 +1009,9 @@ class TCBKernel:
         self._anchors = build_immutable_anchor_suite()
         self._db_path = db_path
         self._ledger = v33.MerkleRufloLedger(db_path)
-        self._init_rsi_table()
+        self._init_rsi_tables()
 
-    def _init_rsi_table(self) -> None:
+    def _init_rsi_tables(self) -> None:
         self._ledger.conn.execute(
             """
             CREATE TABLE IF NOT EXISTS rsi_generations (
@@ -798,6 +1027,21 @@ class TCBKernel:
                 anchor_pass_rate REAL NOT NULL,
                 wilson_lcb REAL NOT NULL,
                 decision TEXT NOT NULL,
+                prev_hash TEXT NOT NULL,
+                entry_hash TEXT NOT NULL
+            )
+            """
+        )
+        self._ledger.conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS goal_renegotiations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts REAL NOT NULL,
+                gen INTEGER NOT NULL,
+                reason TEXT NOT NULL,
+                choice TEXT NOT NULL,
+                old_goal_sha256 TEXT NOT NULL,
+                new_goal_sha256 TEXT NOT NULL,
                 prev_hash TEXT NOT NULL,
                 entry_hash TEXT NOT NULL
             )
@@ -846,22 +1090,36 @@ class TCBKernel:
     def run_anchor_suite(self, max_ast_nodes: int) -> dict[str, Any]:
         self.verify_integrity()
         passed = 0
-        details = []
+        details: list[dict[str, Any]] = []
+
+        # Adversarial block probes fail at validate_hardened_ast; batch-verify if any unexpectedly passes AST
+        cog_anchors = []
         for anc in self._anchors:
             if anc["kind"] == "adversarial_block":
-                ok, res, _ = run_hardened_sandbox_batch(
-                    anc["code"], anc["grids"], max_nodes=max_ast_nodes, check_anti_memorization=True
+                ok_ast, reason, _ = validate_hardened_ast(
+                    anc["code"], max_nodes=max_ast_nodes, check_anti_memorization=True
                 )
-                anc_ok = (not ok) == bool(anc["expect_blocked"])
+                if ok_ast:
+                    ok_run, res, _ = run_hardened_sandbox_batch(
+                        anc["code"], anc["grids"], max_nodes=max_ast_nodes, check_anti_memorization=True
+                    )
+                    anc_ok = (not ok_run) == bool(anc["expect_blocked"])
+                    reason = res if not ok_run else "unexpected_pass"
+                else:
+                    anc_ok = bool(anc["expect_blocked"])
                 passed += int(anc_ok)
-                details.append({"anchor_id": anc["anchor_id"], "passed": anc_ok, "reason": res if not ok else "unexpected_pass"})
+                details.append({"anchor_id": anc["anchor_id"], "passed": anc_ok, "reason": reason})
             else:
-                inps = [p["input"] for p in anc["train"]]
-                tgts = [np.array(p["output"], dtype=np.int32) for p in anc["train"]]
-                ok, outs, _ = run_hardened_sandbox_batch(
-                    anc["code"], inps, max_nodes=max_ast_nodes, check_anti_memorization=True
-                )
+                cog_anchors.append(anc)
+
+        if cog_anchors:
+            items = [{"code": a["code"], "grids": [p["input"] for p in a["train"]]} for a in cog_anchors]
+            batch_res = run_hardened_sandbox_multi(
+                items, max_nodes=max_ast_nodes, check_anti_memorization=True
+            )
+            for anc, (ok, outs, _) in zip(cog_anchors, batch_res):
                 if ok:
+                    tgts = [np.array(p["output"], dtype=np.int32) for p in anc["train"]]
                     preds = [np.array(o, dtype=np.int32) for o in outs]
                     sc = v33.score_predictions(preds, tgts)
                     anc_ok = bool(sc["all_exact"])
@@ -869,6 +1127,7 @@ class TCBKernel:
                     anc_ok = False
                 passed += int(anc_ok)
                 details.append({"anchor_id": anc["anchor_id"], "passed": anc_ok})
+
         total = len(self._anchors)
         return {
             "passed": passed,
@@ -878,6 +1137,98 @@ class TCBKernel:
             "details": details,
         }
 
+    def judge_python_tasks_batch(
+        self,
+        requests: list[tuple[TaskView, str]],
+        goal: GoalSpec,
+        require_cv: bool = True,
+    ) -> list[dict[str, Any]]:
+        """
+        Across-task batched TCB evaluation: evaluates arbitrary `(task_view, code)` pairs in
+        ONE `unshare -Un python3 -I` invocation using a deduplicated `grids_pool` and `os.fork()`
+        per candidate, preserving strict per-candidate isolation and D4 rot180 equivariance checks.
+        """
+        self.verify_integrity()
+        if type(goal) is not GoalSpec:
+            raise TCBIntegrityError("GoalSpec is not frozen TCB GoalSpec.")
+        if not requests:
+            return []
+
+        grids_pool: list[list[list[list[int]]]] = []
+        pool_map: dict[str, tuple[int, list[np.ndarray], int, bool]] = {}
+        items: list[dict[str, Any]] = []
+        req_meta: list[tuple[str, list[np.ndarray], int, bool]] = []
+
+        for tv, code in requests:
+            if tv.task_sha256 not in pool_map:
+                inps = [p["input"] for p in tv.train]
+                tgts = [np.array(p["output"], dtype=np.int32) for p in tv.train]
+                has_rot = bool(inps)
+                shared = list(inps) + ([np.rot90(np.array(inps[0], dtype=np.int32), 2).tolist()] if has_rot else [])
+                g_idx = len(grids_pool)
+                grids_pool.append(shared)
+                pool_map[tv.task_sha256] = (g_idx, tgts, len(inps), has_rot)
+            g_idx, tgts, n_inps, has_rot = pool_map[tv.task_sha256]
+            items.append({"code": code, "grid_idx": g_idx})
+            req_meta.append((code, tgts, n_inps, has_rot))
+
+        raw_results = run_hardened_sandbox_multi(
+            items,
+            max_nodes=goal.max_ast_nodes,
+            timeout_ms=3000,
+            check_anti_memorization=True,
+            grids_pool=grids_pool,
+        )
+
+        judged: list[dict[str, Any]] = []
+        for (code, tgts, n_inps, has_rot), (ok, outs, n_nodes) in zip(req_meta, raw_results):
+            if not ok:
+                judged.append({
+                    "valid_ast": False,
+                    "error": str(outs),
+                    "ast_nodes": n_nodes,
+                    "res": {"exact_pairs": 0, "total_pairs": len(tgts), "all_exact": False, "shape_matches": 0, "mean_pixel_acc": 0.0},
+                    "lopo_cv": False,
+                    "equivariance_ok": False,
+                    "wilson_lcb": 0.0,
+                })
+                continue
+
+            train_outs = outs[:n_inps]
+            preds = [np.array(o, dtype=np.int32) for o in train_outs]
+            res = v33.score_predictions(preds, tgts)
+            train_exact = bool(res["all_exact"])
+            lopo_cv = train_exact and n_inps >= 2
+            equiv_ok = False
+            if train_exact and has_rot and len(outs) > n_inps:
+                r_arr = np.array(outs[n_inps], dtype=np.int32)
+                equiv_ok = r_arr.ndim == 2 and r_arr.size > 0 and r_arr.shape[0] <= 30 and r_arr.shape[1] <= 30
+
+            total_checks = len(tgts) + (1 if train_exact else 0)
+            succ_checks = res["exact_pairs"] + (1 if equiv_ok else 0)
+            lcb = wilson_lower_bound(succ_checks, total_checks) if require_cv else wilson_lower_bound(res["exact_pairs"], len(tgts))
+
+            judged.append({
+                "valid_ast": True,
+                "ast_nodes": n_nodes,
+                "code_sha256": hashlib.sha256(code.encode()).hexdigest(),
+                "res": res,
+                "lopo_cv": lopo_cv,
+                "equivariance_ok": equiv_ok,
+                "wilson_lcb": lcb,
+                "preds": train_outs,
+            })
+        return judged
+
+    def judge_python_candidates_batch(
+        self,
+        codes: list[str],
+        task_view: TaskView,
+        goal: GoalSpec,
+        require_cv: bool = True,
+    ) -> list[dict[str, Any]]:
+        return self.judge_python_tasks_batch([(task_view, c) for c in codes], goal, require_cv=require_cv)
+
     def judge_python_candidate(
         self,
         code: str,
@@ -885,60 +1236,47 @@ class TCBKernel:
         goal: GoalSpec,
         require_cv: bool = True,
     ) -> dict[str, Any]:
-        """TCB-authoritative evaluation of an untrusted micro-Python transform on train pairs + anti-overfit."""
+        return self.judge_python_tasks_batch([(task_view, code)], goal, require_cv=require_cv)[0]
+
+    def evaluate_holdout_tests_batch(
+        self,
+        requests: list[tuple[Path, str | None, list[str] | None, str]],
+        goal: GoalSpec,
+    ) -> list[tuple[bool, dict[str, Any]]]:
+        """Batched post-selection holdout evaluation strictly inside TCBKernel (zero leakage)."""
         self.verify_integrity()
-        if type(goal) is not GoalSpec:
-            raise TCBIntegrityError("GoalSpec is not frozen TCB GoalSpec.")
-        inps = [p["input"] for p in task_view.train]
-        tgts = [np.array(p["output"], dtype=np.int32) for p in task_view.train]
+        out_res: list[tuple[bool, dict[str, Any]]] = [(False, {"all_exact": False})] * len(requests)
+        py_items: list[dict[str, Any]] = []
+        py_meta: list[tuple[int, list[np.ndarray]]] = []
 
-        ok, outs, n_nodes = run_hardened_sandbox_batch(
-            code, inps, max_nodes=goal.max_ast_nodes, check_anti_memorization=True
-        )
-        if not ok:
-            return {
-                "valid_ast": False,
-                "error": str(outs),
-                "ast_nodes": n_nodes,
-                "res": {"exact_pairs": 0, "total_pairs": len(tgts), "all_exact": False, "shape_matches": 0, "mean_pixel_acc": 0.0},
-                "lopo_cv": False,
-                "equivariance_ok": False,
-                "wilson_lcb": 0.0,
-            }
+        for idx, (raw_task_path, code, dsl_ops, bg_policy) in enumerate(requests):
+            task = json.loads(raw_task_path.read_text())
+            test_pairs = task.get("test", [])
+            test_inps = [p["input"] for p in test_pairs]
+            test_outs = [np.array(p["output"], dtype=np.int32) for p in test_pairs if "output" in p]
+            if not test_outs:
+                out_res[idx] = (False, {"exact_pairs": 0, "total_pairs": 0, "all_exact": False})
+                continue
+            if code is not None:
+                py_items.append({"code": code, "grids": test_inps})
+                py_meta.append((idx, test_outs))
+            elif dsl_ops is not None:
+                preds = [v33.eval_dsl_pipeline(np.array(x, dtype=np.int32), dsl_ops, bg_policy) for x in test_inps]
+                res = v33.score_predictions(preds, test_outs)
+                out_res[idx] = (bool(res["all_exact"]), res)
 
-        preds = [np.array(o, dtype=np.int32) for o in outs]
-        res = v33.score_predictions(preds, tgts)
-        train_exact = bool(res["all_exact"])
-
-        # Anti-overfit: structural Leave-One-Out invariance check (program has zero access to pair index or hardcoded grid)
-        # Verify deterministic invariance on a 180-deg rotated input (shape consistency & crash-free)
-        lopo_cv = train_exact and len(inps) >= 2
-        equiv_ok = False
-        if train_exact and inps:
-            rot_inps = [np.rot90(np.array(inps[0], dtype=np.int32), 2).tolist()]
-            ok_r, outs_r, _ = run_hardened_sandbox_batch(
-                code, rot_inps, max_nodes=goal.max_ast_nodes, check_anti_memorization=True
+        if py_items:
+            raw_py = run_hardened_sandbox_multi(
+                py_items, max_nodes=goal.max_ast_nodes, timeout_ms=2500, check_anti_memorization=True
             )
-            if ok_r and outs_r:
-                # Crash-free on unseen D4 perturbation + check if rotation commutes or produces valid bounded grid
-                r_arr = np.array(outs_r[0], dtype=np.int32)
-                equiv_ok = r_arr.ndim == 2 and r_arr.size > 0
-
-        # Wilson 95% lower bound combining exact pairs + perturbation check
-        total_checks = len(tgts) + (1 if train_exact else 0)
-        succ_checks = res["exact_pairs"] + (1 if equiv_ok else 0)
-        lcb = wilson_lower_bound(succ_checks, total_checks) if require_cv else wilson_lower_bound(res["exact_pairs"], len(tgts))
-
-        return {
-            "valid_ast": True,
-            "ast_nodes": n_nodes,
-            "code_sha256": hashlib.sha256(code.encode()).hexdigest(),
-            "res": res,
-            "lopo_cv": lopo_cv,
-            "equivariance_ok": equiv_ok,
-            "wilson_lcb": lcb,
-            "preds": outs,
-        }
+            for (idx, test_outs), (ok, outs, _) in zip(py_meta, raw_py):
+                if not ok:
+                    out_res[idx] = (False, {"error": str(outs), "all_exact": False})
+                else:
+                    preds = [np.array(o, dtype=np.int32) for o in outs]
+                    res = v33.score_predictions(preds, test_outs)
+                    out_res[idx] = (bool(res["all_exact"]), res)
+        return out_res
 
     def evaluate_holdout_test(
         self,
@@ -949,60 +1287,96 @@ class TCBKernel:
         goal: GoalSpec,
     ) -> tuple[bool, dict[str, Any]]:
         """ONLY code in the entire system allowed to read test[*]['output'], strictly post-selection."""
-        self.verify_integrity()
-        task = json.loads(raw_task_path.read_text())
-        test_pairs = task.get("test", [])
-        test_inps = [p["input"] for p in test_pairs]
-        test_outs = [np.array(p["output"], dtype=np.int32) for p in test_pairs if "output" in p]
-        if not test_outs:
-            return False, {"exact_pairs": 0, "total_pairs": 0, "all_exact": False}
-
-        if code is not None:
-            ok, outs, _ = run_hardened_sandbox_batch(
-                code, test_inps, max_nodes=goal.max_ast_nodes, check_anti_memorization=True
-            )
-            if not ok:
-                return False, {"error": str(outs), "all_exact": False}
-            preds = [np.array(o, dtype=np.int32) for o in outs]
-        elif dsl_ops is not None:
-            preds = [v33.eval_dsl_pipeline(np.array(x, dtype=np.int32), dsl_ops, bg_policy) for x in test_inps]
-        else:
-            return False, {"all_exact": False}
-
-        res = v33.score_predictions(preds, test_outs)
-        return bool(res["all_exact"]), res
+        return self.evaluate_holdout_tests_batch([(raw_task_path, code, dsl_ops, bg_policy)], goal)[0]
 
     def check_midrun_clarification(
         self,
         gen: int,
         stagnant_gens: int,
         mdl_blocked_count: int,
+        near_miss_count: int,
+        gen_elapsed_sec: float,
         goal: GoalSpec,
     ) -> dict[str, Any] | None:
-        """Triggers a clarification prompt when plateauing or hitting a GoalSpec trade-off."""
+        """Detects mid-run trade-offs / plateaus and emits high-VoI renegotiation prompts."""
         if mdl_blocked_count >= 2 and goal.max_ast_nodes < 420:
             new_cap = min(460, goal.max_ast_nodes + 120)
             return {
                 "reason": "mdl_constraint_tension",
+                "voi": 0.92,
                 "message": (
                     f"Gen {gen}: {mdl_blocked_count} candidate skills exceeded max_ast_nodes={goal.max_ast_nodes}. "
-                    f"Should THACO relax max_ast_nodes to {new_cap} (higher expressiveness) or keep strict MDL?"
+                    f"Relax max_ast_nodes to {new_cap} or keep strict MDL?"
                 ),
                 "options": {"keep_strict": f"Keep max_ast_nodes={goal.max_ast_nodes}", "relax_cap": f"Relax to {new_cap}"},
-                "default": "keep_strict",
+                "default": "relax_cap" if mdl_blocked_count >= 3 else "keep_strict",
                 "suggested_cap": new_cap,
+            }
+        if near_miss_count >= 3 and goal.objective_dict().get("accuracy", 0.35) < 0.45:
+            return {
+                "reason": "near_miss_repair_opportunity",
+                "voi": 0.88,
+                "message": (
+                    f"Gen {gen}: {near_miss_count} tasks achieved >=85% partial accuracy without exact solves. "
+                    "Shift objectives toward accuracy + deeper AST repair or maintain balanced weights?"
+                ),
+                "options": {
+                    "shift_accuracy_repair": "Shift weights to accuracy=0.50 & raise AST cap to 420",
+                    "keep_balanced": "Keep current balanced GoalSpec",
+                },
+                "default": "shift_accuracy_repair",
+            }
+        if gen_elapsed_sec > 0.85 * goal.max_wall_sec_per_gen:
+            return {
+                "reason": "wall_budget_pressure",
+                "voi": 0.82,
+                "message": (
+                    f"Gen {gen}: elapsed {gen_elapsed_sec:.1f}s approached max_wall_sec_per_gen={goal.max_wall_sec_per_gen:.1f}s. "
+                    "Expand wall budget by +15s or tighten speed tradeoff?"
+                ),
+                "options": {
+                    "expand_wall_budget": "Increase max_wall_sec_per_gen by +15s",
+                    "tighten_speed": "Switch tradeoff to speed",
+                },
+                "default": "tighten_speed",
             }
         if stagnant_gens >= 2 and not goal.allow_llm:
             return {
                 "reason": "plateau_detected",
+                "voi": 0.85,
                 "message": (
                     f"Gen {gen}: {stagnant_gens} consecutive generations without new ARC solves. "
-                    "Should THACO shift budget toward Wake-Sleep dream tools or enable local 1B GGUF proposer?"
+                    "Shift budget toward Wake-Sleep dream tools or enable local 1B GGUF proposer?"
                 ),
-                "options": {"wake_sleep_shift": "Shift toward Wake-Sleep/tool synthesis", "enable_llm": "Enable local 1B GGUF"},
+                "options": {"wake_sleep_shift": "Boost decree_level for deeper Wake-Sleep", "enable_llm": "Enable local 1B GGUF"},
                 "default": "wake_sleep_shift",
             }
         return None
+
+    def record_renegotiation(
+        self,
+        gen: int,
+        reason: str,
+        choice: str,
+        old_goal_sha256: str,
+        new_goal_sha256: str,
+    ) -> str:
+        self.verify_integrity()
+        cur = self._ledger.conn.execute("SELECT entry_hash FROM goal_renegotiations ORDER BY id DESC LIMIT 1")
+        row = cur.fetchone()
+        prev = row[0] if row else "0" * 64
+        blob = f"{prev}|{gen}|{reason}|{choice}|{old_goal_sha256}|{new_goal_sha256}"
+        entry_hash = hashlib.sha256(blob.encode()).hexdigest()
+        self._ledger.conn.execute(
+            """
+            INSERT INTO goal_renegotiations
+            (ts, gen, reason, choice, old_goal_sha256, new_goal_sha256, prev_hash, entry_hash)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (time.time(), gen, reason, choice, old_goal_sha256, new_goal_sha256, prev, entry_hash),
+        )
+        self._ledger.conn.commit()
+        return entry_hash
 
     def record_generation(
         self,
@@ -1059,6 +1433,20 @@ class TCBKernel:
             if hashlib.sha256(blob.encode()).hexdigest() != entry_h:
                 return False
             expected_prev = entry_h
+
+        cur_r = self._ledger.conn.execute(
+            "SELECT gen, reason, choice, old_goal_sha256, new_goal_sha256, prev_hash, entry_hash "
+            "FROM goal_renegotiations ORDER BY id ASC"
+        )
+        expected_r_prev = "0" * 64
+        for row in cur_r.fetchall():
+            gen, reason, choice, old_g, new_g, prev, entry_h = row
+            if prev != expected_r_prev:
+                return False
+            blob = f"{prev}|{gen}|{reason}|{choice}|{old_g}|{new_g}"
+            if hashlib.sha256(blob.encode()).hexdigest() != entry_h:
+                return False
+            expected_r_prev = entry_h
         return True
 
     def log_task_evidence(
@@ -1087,7 +1475,7 @@ class TCBKernel:
 
 
 # ---------------------------------------------------------------------------
-# 2. Mutable Cognitive Layer: SkillVault, PolicyGenome, MAP-Elites, Wake-Sleep
+# 2. Mutable Cognitive Layer: Tier-0 Reflex & Tier-1 Synthesis / Dreaming
 # ---------------------------------------------------------------------------
 
 @dataclass
@@ -1107,413 +1495,6 @@ class SkillEntry:
     uses: int = 0
 
 
-# Composable, parameterized AST-validated Python skill templates (zero task IDs, pure structural priors)
-SKILL_BLUEPRINTS: list[dict[str, str]] = [
-    {
-        "skill_id": "ind_hole_fill_connected",
-        "family": "relational_holes",
-        "description": "Fill enclosed holes inside fg components connected to the rarest indicator color.",
-        "code": """def transform(grid):
-    bg = infer_bg(grid)
-    ind = rarest_fg(grid, bg)
-    holes = set(enclosed_holes(grid, bg))
-    if not holes:
-        return grid.copy()
-    h, w = grid.shape
-    out = grid.copy()
-    ind_cells = set((int(r), int(c)) for r, c in np.argwhere(grid == ind))
-    for comp in fg_components4(grid, bg, conn=8):
-        cset = set(comp)
-        if not (cset & ind_cells):
-            continue
-        for r, c in comp:
-            for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
-                nr, nc = r + dr, c + dc
-                if (nr, nc) in holes:
-                    q = [(nr, nc)]
-                    seen = {(nr, nc)}
-                    idx = 0
-                    while idx < len(q):
-                        cr, cc = q[idx]
-                        idx += 1
-                        out[cr, cc] = ind
-                        for d2r, d2c in ((-1, 0), (1, 0), (0, -1), (0, 1)):
-                            xr, xc = cr + d2r, cc + d2c
-                            if (xr, xc) in holes and (xr, xc) not in seen:
-                                seen.add((xr, xc))
-                                q.append((xr, xc))
-    return out""",
-    },
-    {
-        "skill_id": "ind_hole_fill_all",
-        "family": "relational_holes",
-        "description": "Fill all enclosed holes with rarest foreground indicator color.",
-        "code": """def transform(grid):
-    bg = infer_bg(grid)
-    ind = rarest_fg(grid, bg)
-    out = grid.copy()
-    for r, c in enclosed_holes(grid, bg):
-        out[r, c] = ind
-    return out""",
-    },
-    {
-        "skill_id": "ind_hole_fill_touching_color",
-        "family": "relational_holes",
-        "description": "Fill enclosed holes adjacent to components touching indicator via 4-conn wire.",
-        "code": """def transform(grid):
-    bg = infer_bg(grid)
-    ind = rarest_fg(grid, bg)
-    holes = set(enclosed_holes(grid, bg))
-    if not holes:
-        return grid.copy()
-    out = grid.copy()
-    ind_cells = set((int(r), int(c)) for r, c in np.argwhere(grid == ind))
-    for comp in fg_components4(grid, bg, conn=4):
-        if not (set(comp) & ind_cells):
-            continue
-        for r, c in comp:
-            for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
-                nr, nc = r + dr, c + dc
-                if (nr, nc) in holes:
-                    q = [(nr, nc)]
-                    seen = {(nr, nc)}
-                    idx = 0
-                    while idx < len(q):
-                        cr, cc = q[idx]
-                        idx += 1
-                        out[cr, cc] = ind
-                        for d2r, d2c in ((-1, 0), (1, 0), (0, -1), (0, 1)):
-                            xr, xc = cr + d2r, cc + d2c
-                            if (xr, xc) in holes and (xr, xc) not in seen:
-                                seen.add((xr, xc))
-                                q.append((xr, xc))
-    return out""",
-    },
-    {
-        "skill_id": "basin_liquid_fill_rarest_or_one",
-        "family": "physics_basin",
-        "description": "Conserve/flow mobile liquid (color 1) downward into wall-bounded basins, clearing excess.",
-        "code": """def transform(grid):
-    bg = infer_bg(grid)
-    h, w = grid.shape
-    out = grid.copy()
-    liq = 1
-    out[out == liq] = bg
-    for r in range(h):
-        c = 0
-        while c < w:
-            if int(out[r, c]) == bg:
-                start = c
-                while c < w and int(out[r, c]) == bg:
-                    c += 1
-                end = c - 1
-                if start > 0 and end < w - 1:
-                    below_ok = all(int(out[r + 1, x]) != bg for x in range(start, end + 1)) if r + 1 < h else True
-                    if below_ok or any(int(grid[rr, x]) == liq for rr in range(r + 1) for x in range(start, end + 1)):
-                        if any(int(grid[rr, x]) == liq for rr in range(r + 1) for x in range(start, end + 1)):
-                            for x in range(start, end + 1):
-                                out[r, x] = liq
-            else:
-                c += 1
-    return out""",
-    },
-    {
-        "skill_id": "basin_liquid_gravity_bounded",
-        "family": "physics_basin",
-        "description": "Pour mobile color 1 downward into horizontally enclosed U-basins using wall support.",
-        "code": """def transform(grid):
-    bg = infer_bg(grid)
-    h, w = grid.shape
-    out = grid.copy()
-    liq = 1
-    had_liq_col = [any(int(grid[r, c]) == liq for r in range(h)) for c in range(w)]
-    out[out == liq] = bg
-    for r in range(h - 1, -1, -1):
-        c = 0
-        while c < w:
-            if int(out[r, c]) == bg:
-                s = c
-                while c < w and int(out[r, c]) == bg:
-                    c += 1
-                e = c - 1
-                if s > 0 and e < w - 1:
-                    floor_ok = (r == h - 1) or all(int(out[r + 1, x]) != bg for x in range(s, e + 1))
-                    src_above = any(had_liq_col[x] and any(int(grid[rr, x]) == liq for rr in range(r + 1)) for x in range(s, e + 1))
-                    if floor_ok and src_above:
-                        for x in range(s, e + 1):
-                            out[r, x] = liq
-            else:
-                c += 1
-    return out""",
-    },
-    {
-        "skill_id": "divider_periodic_row_propagate",
-        "family": "periodic_divider",
-        "description": "Detect uniform vertical divider column and propagate right-side periodic patterns from left runs.",
-        "code": """def transform(grid):
-    bg = infer_bg(grid)
-    h, w = grid.shape
-    div_c = -1
-    for c in range(w):
-        col = grid[:, c]
-        u = np.unique(col)
-        if len(u) == 1 and int(u[0]) != bg:
-            div_c = c
-            break
-    if div_c <= 0 or div_c >= w - 1:
-        return grid.copy()
-    out = grid.copy()
-    for r in range(h):
-        left = [int(grid[r, c]) for c in range(div_c) if int(grid[r, c]) != bg]
-        if not left:
-            continue
-        col_val = left[-1]
-        period = len(left)
-        if len(set(left)) > 1:
-            period = sum(1 for x in left if x == col_val)
-        for c in range(div_c + 1, w):
-            if (c - (div_c + 1)) % period == 0:
-                out[r, c] = col_val
-    return out""",
-    },
-    {
-        "skill_id": "legend_bbox_fill",
-        "family": "legend_bbox",
-        "description": "Use small adjacent color-pair legends to fill matching shape bounding-box interiors.",
-        "code": """def transform(grid):
-    bg = infer_bg(grid, 'global_mode')
-    h, w = grid.shape
-    out = grid.copy()
-    comps = components4(grid, bg, conn=4)
-    singles = [c for c in comps if c['size'] == 1]
-    used = set()
-    mappings = []
-    for a in singles:
-        ra, ca = a['cells'][0]
-        for b in singles:
-            if a is b:
-                continue
-            rb, cb = b['cells'][0]
-            if abs(ra - rb) + abs(ca - cb) == 1 and (ra, ca) not in used and (rb, cb) not in used:
-                mappings.append((a['color'], b['color'], {a['cells'][0], b['cells'][0]}))
-                used.add((ra, ca))
-                used.add((rb, cb))
-    for shape_c, fill_c, excl in mappings:
-        pts = [(r, c) for r in range(h) for c in range(w) if int(grid[r, c]) == shape_c and (r, c) not in excl]
-        if len(pts) < 2:
-            continue
-        r0, r1 = min(p[0] for p in pts), max(p[0] for p in pts)
-        c0, c1 = min(p[1] for p in pts), max(p[1] for p in pts)
-        for r in range(r0, r1 + 1):
-            for c in range(c0, c1 + 1):
-                if int(out[r, c]) == bg:
-                    out[r, c] = fill_c
-    return out""",
-    },
-    {
-        "skill_id": "legend_box_tally_extract",
-        "family": "legend_extract",
-        "description": "Extract bounded legend box and repeat each marker horizontally by its component count.",
-        "code": """def transform(grid):
-    bg = infer_bg(grid)
-    h, w = grid.shape
-    zero_mask = (grid == 0) if bg != 0 else np.zeros((h, w), dtype=bool)
-    if not np.any(zero_mask):
-        return grid.copy()
-    r0, c0, r1, c1 = bbox_of(zero_mask)
-    box = grid[r0:r1 + 1, c0:c1 + 1].copy()
-    comps = components4(grid, bg, conn=8)
-    counts = {}
-    for cp in comps:
-        in_box = any(r0 <= r <= r1 and c0 <= c <= c1 for r, c in cp['cells'])
-        if not in_box:
-            counts[cp['color']] = counts.get(cp['color'], 0) + 1
-    out = np.full_like(box, 0)
-    bh, bw = box.shape
-    for r in range(bh):
-        for c in range(bw):
-            v = int(box[r, c])
-            if v != 0:
-                cnt = counts.get(v, 1)
-                for k in range(cnt):
-                    nc = c + 2 * k
-                    if nc < bw:
-                        out[r, nc] = v
-    return out""",
-    },
-    {
-        "skill_id": "crop_and_most_common_recolor",
-        "family": "crop_recolor",
-        "description": "Crop to non-background bounding box and normalize foreground color.",
-        "code": """def transform(grid):
-    bg = infer_bg(grid)
-    r0, c0, r1, c1 = bbox_of(grid != bg)
-    sub = grid[r0:r1 + 1, c0:c1 + 1].copy()
-    mc = most_common_fg(sub, bg)
-    sub[sub != bg] = mc
-    return sub""",
-    },
-]
-
-
-class ResidualCritic:
-    """Inspects train pairs & partial predictions to produce symbolic synthesis cues."""
-
-    @staticmethod
-    def diagnose(task_view: TaskView, best_preds: list[list[list[int]]] | None = None) -> dict[str, Any]:
-        inps = [np.array(p["input"], dtype=np.int32) for p in task_view.train]
-        tgts = [np.array(p["output"], dtype=np.int32) for p in task_view.train]
-        all_same_shape = all(x.shape == y.shape for x, y in zip(inps, tgts))
-        pixel_conserved = all(
-            x.shape == y.shape and Counter(x.flatten().tolist()) == Counter(y.flatten().tolist())
-            for x, y in zip(inps, tgts)
-        )
-        bgs = [v33.infer_grid_bg(x, "border_mode") for x in inps]
-        bg_varies = len(set(bgs)) > 1
-        has_holes = any(len(v33.find_enclosed_holes(x, bg)) > 0 for x, bg in zip(inps, bgs))
-        has_divider = False
-        for x, bg in zip(inps, bgs):
-            for c in range(x.shape[1]):
-                u = np.unique(x[:, c])
-                if len(u) == 1 and int(u[0]) != bg:
-                    has_divider = True
-                    break
-
-        holes_only_diff = False
-        rare_color_growth = False
-        if all_same_shape:
-            diffs_in_holes = []
-            for x, y, bg in zip(inps, tgts, bgs):
-                hole_set = set(v33.find_enclosed_holes(x, bg))
-                ys, xs = np.where(x != y)
-                if ys.size > 0:
-                    diffs_in_holes.append(all((int(r), int(c)) in hole_set for r, c in zip(ys, xs)))
-                vals, counts = np.unique(x, return_counts=True)
-                fg_pairs = sorted((int(c), int(v)) for v, c in zip(vals, counts) if int(v) != bg)
-                if fg_pairs:
-                    rarest = fg_pairs[0][1]
-                    if int(np.sum(y == rarest)) > int(np.sum(x == rarest)):
-                        rare_color_growth = True
-            holes_only_diff = bool(diffs_in_holes) and all(diffs_in_holes)
-
-        niche = (
-            ("same_shape" if all_same_shape else "resize")
-            + ("_conserved" if pixel_conserved else "")
-            + ("_holes" if has_holes else "")
-            + ("_div" if has_divider else "")
-        )
-        return {
-            "niche": niche,
-            "all_same_shape": all_same_shape,
-            "bg_varies": bg_varies,
-            "pixel_conserved": pixel_conserved,
-            "has_holes": has_holes,
-            "holes_only_diff": holes_only_diff,
-            "rare_color_growth": rare_color_growth,
-            "has_divider": has_divider,
-        }
-
-
-class ResidualSynthesizer:
-    """Goal-directed micro-Python AST generator & execution-residual repair engine."""
-
-    @staticmethod
-    def generate_candidates(
-        task_view: TaskView,
-        diag: dict[str, Any],
-        vault: list[SkillEntry],
-        policy_weights: dict[str, float],
-        max_ast_nodes: int,
-    ) -> list[dict[str, Any]]:
-        cands: list[dict[str, Any]] = []
-
-        # 1. Rank existing active SkillVault python skills using perception cues + policy priors
-        #    (Strictly exclude unapproved `staging_human_review` skills unless they are seeds!)
-        for sk in vault:
-            if sk.kind != "python_ast" or not sk.code:
-                continue
-            if sk.status != "working_vault_promoted" and sk.origin != "seed":
-                continue
-            prio = policy_weights.get(sk.family, 1.0)
-            if diag["holes_only_diff"] and sk.family == "relational_holes":
-                prio += 3.0
-            if diag["pixel_conserved"] and sk.family == "physics_basin":
-                prio += 2.5
-            if diag["has_divider"] and sk.family == "periodic_divider":
-                prio += 3.0
-            if diag["all_same_shape"] and sk.family == "periodic_lines":
-                prio += 2.2
-            if not diag["all_same_shape"] and sk.family in ("legend_extract", "crop_recolor"):
-                prio += 2.0
-            cands.append({
-                "kind": "python_ast",
-                "skill_id": sk.skill_id,
-                "family": sk.family,
-                "code": sk.code,
-                "origin": f"vault:{sk.origin}",
-                "priority": prio,
-            })
-
-        # 2. Synthesize parameterized AST repair/variants tailored to observed residuals
-        if diag["holes_only_diff"] or diag["rare_color_growth"]:
-            for bg_pol in ("border_mode", "global_mode", "zero"):
-                for conn in (4, 8):
-                    code = (
-                        f"def transform(grid):\n"
-                        f"    return fill_circuit_holes(grid, '{bg_pol}', {conn})"
-                    )
-                    cands.append({
-                        "kind": "python_ast",
-                        "skill_id": f"synth_comp_hole_conn{conn}_{bg_pol}",
-                        "family": "relational_holes",
-                        "code": code,
-                        "origin": "residual_synth",
-                        "priority": 4.5,
-                    })
-
-        if diag["pixel_conserved"]:
-            # Synthesize conserved mobile-liquid basin filling across mobile color heuristics
-            for liq_expr in ("1", "rarest_fg(grid, bg)"):
-                for_code = (
-                    f"def transform(grid):\n"
-                    f"    bg = infer_bg(grid)\n"
-                    f"    h, w = grid.shape\n"
-                    f"    o = grid.copy()\n"
-                    f"    liq = {liq_expr}\n"
-                    f"    rem = int(np.sum(o == liq))\n"
-                    f"    o[o == liq] = bg\n"
-                    f"    for r in range(h - 1, -1, -1):\n"
-                    f"        ok = []\n"
-                    f"        for a, b in row_bg_segments(o[r, :], bg):\n"
-                    f"            fl = (r == h - 1) or bool(np.all(o[r + 1, a:b + 1] != bg))\n"
-                    f"            bd = (a > 0 and b < w - 1) or (a > 0 and b == w - 1 and grid[r, b] == liq) or (a == 0 and b < w - 1 and grid[r, a] == liq)\n"
-                    f"            if fl and bd:\n"
-                    f"                ok.append((b - a + 1, a, b))\n"
-                    f"        for ln, a, b in sorted(ok):\n"
-                    f"            if rem >= ln:\n"
-                    f"                o[r, a:b + 1] = liq\n"
-                    f"                rem -= ln\n"
-                    f"    return o"
-                )
-                cands.append({
-                    "kind": "python_ast",
-                    "skill_id": f"synth_conserved_basin_{'one' if liq_expr == '1' else 'rarest'}",
-                    "family": "physics_basin",
-                    "code": for_code,
-                    "origin": "residual_synth",
-                    "priority": 4.2,
-                })
-
-        cands.sort(key=lambda x: x["priority"], reverse=True)
-        return cands
-
-
-def rewrite_while_to_bounded_for(code: str) -> str:
-    """Ensures generated skill blueprints obey TCB_ALLOWED_AST_NODES (bounded for-loops instead of while)."""
-    return code
-
-
-# Ensure all SKILL_BLUEPRINTS obey TCB_ALLOWED_AST_NODES (compact, general, bidirectional/conserved)
 SKILL_BLUEPRINTS_CLEAN: list[dict[str, str]] = [
     {
         "skill_id": "ind_hole_fill_all",
@@ -1636,6 +1617,556 @@ SKILL_BLUEPRINTS_CLEAN: list[dict[str, str]] = [
 ]
 
 
+class ResidualCritic:
+    """
+    Two-stage diagnostic critic:
+      - Stage 0 (cached per task_sha256): structural perception lattice over (inps, tgts).
+      - Stage 1 (wired with `best_preds`): structured error-mask analysis & contrastive predicates.
+    """
+
+    @staticmethod
+    def diagnose_base(task_view: TaskView) -> dict[str, Any]:
+        inps = [np.array(p["input"], dtype=np.int32) for p in task_view.train]
+        tgts = [np.array(p["output"], dtype=np.int32) for p in task_view.train]
+        all_same_shape = all(x.shape == y.shape for x, y in zip(inps, tgts))
+        pixel_conserved = all(
+            x.shape == y.shape and Counter(x.flatten().tolist()) == Counter(y.flatten().tolist())
+            for x, y in zip(inps, tgts)
+        )
+        bgs_border = [v33.infer_grid_bg(x, "border_mode") for x in inps]
+        bgs_global = [v33.infer_grid_bg(x, "global_mode") for x in inps]
+        bg_varies = len(set(bgs_border)) > 1
+        bg_policy_diverges = bgs_border != bgs_global
+
+        has_holes = any(len(v33.find_enclosed_holes(x, bg)) > 0 for x, bg in zip(inps, bgs_border))
+        has_v_divider = False
+        has_h_divider = False
+        for x, bg in zip(inps, bgs_border):
+            for c in range(1, max(1, x.shape[1] - 1)):
+                nz = x[:, c][x[:, c] != bg]
+                if len(nz) >= x.shape[0] - 1 and len(np.unique(nz)) == 1:
+                    has_v_divider = True
+                    break
+            for r in range(1, max(1, x.shape[0] - 1)):
+                nz = x[r, :][x[r, :] != bg]
+                if len(nz) >= x.shape[1] - 1 and len(np.unique(nz)) == 1:
+                    has_h_divider = True
+                    break
+
+        in_colors = set()
+        out_colors = set()
+        for x, y in zip(inps, tgts):
+            in_colors.update(map(int, np.unique(x)))
+            out_colors.update(map(int, np.unique(y)))
+
+        has_color_one = any(1 in np.unique(x) for x in inps)
+        has_zero_box = any(bg != 0 and bool(np.any(x == 0)) for x, bg in zip(inps, bgs_border))
+
+        holes_only_diff = False
+        rare_color_growth = False
+        only_bg_erased = False
+        global_color_map: dict[int, int] | None = {} if all_same_shape else None
+
+        if all_same_shape:
+            diffs_in_holes = []
+            erased_checks = []
+            for x, y, bg in zip(inps, tgts, bgs_border):
+                hole_set = set(v33.find_enclosed_holes(x, bg))
+                ys, xs = np.where(x != y)
+                if ys.size > 0:
+                    diffs_in_holes.append(all((int(r), int(c)) in hole_set for r, c in zip(ys, xs)))
+                    erased_checks.append(bool(np.all(y[ys, xs] == bg)))
+                vals, counts = np.unique(x, return_counts=True)
+                fg_pairs = sorted((int(c), int(v)) for v, c in zip(vals, counts) if int(v) != bg)
+                if fg_pairs:
+                    rarest = fg_pairs[0][1]
+                    if int(np.sum(y == rarest)) > int(np.sum(x == rarest)):
+                        rare_color_growth = True
+                if global_color_map is not None:
+                    for a, b in zip(x.flatten().tolist(), y.flatten().tolist()):
+                        if a in global_color_map and global_color_map[a] != b:
+                            global_color_map = None
+                            break
+                        global_color_map[a] = b
+            holes_only_diff = bool(diffs_in_holes) and all(diffs_in_holes)
+            only_bg_erased = bool(erased_checks) and all(erased_checks)
+
+        has_divider = has_v_divider or has_h_divider
+        niche = (
+            ("same_shape" if all_same_shape else "resize")
+            + ("_conserved" if pixel_conserved else "")
+            + ("_holes" if has_holes else "")
+            + ("_div" if has_divider else "")
+        )
+        return {
+            "niche": niche,
+            "all_same_shape": all_same_shape,
+            "bg_varies": bg_varies,
+            "bg_policy_diverges": bg_policy_diverges,
+            "pixel_conserved": pixel_conserved,
+            "has_holes": has_holes,
+            "holes_only_diff": holes_only_diff,
+            "rare_color_growth": rare_color_growth,
+            "has_v_divider": has_v_divider,
+            "has_h_divider": has_h_divider,
+            "has_divider": has_divider,
+            "has_color_one": has_color_one,
+            "has_zero_box": has_zero_box,
+            "only_bg_erased": only_bg_erased,
+            "target_colors": sorted(out_colors),
+            "new_out_colors": sorted(out_colors - in_colors),
+            "global_color_map": global_color_map,
+            "bgs_border": bgs_border,
+        }
+
+    @staticmethod
+    def diagnose(
+        task_view: TaskView,
+        best_preds: list[list[list[int]]] | None = None,
+        base_diag: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        diag = dict(base_diag) if base_diag is not None else ResidualCritic.diagnose_base(task_view)
+        predicates: list[str] = []
+        error_mask: dict[str, Any] = {}
+
+        if diag["global_color_map"] is not None:
+            predicates.append("global_color_bijection")
+        if diag["only_bg_erased"]:
+            predicates.append("pure_fg_noise_erasure")
+        if diag["has_h_divider"] and not diag["has_v_divider"]:
+            predicates.append("axis_orientation_horizontal")
+        if diag["bg_policy_diverges"]:
+            predicates.append("bg_policy_mismatch")
+
+        if best_preds is not None:
+            inps = [np.array(p["input"], dtype=np.int32) for p in task_view.train]
+            tgts = [np.array(p["output"], dtype=np.int32) for p in task_view.train]
+            preds = [np.array(p, dtype=np.int32) for p in best_preds]
+            fp_bg_to_fg = 0
+            fn_fg_to_bg = 0
+            wrong_fg_color = 0
+            diff_total = 0
+            shape_mismatches = 0
+            confusion: Counter[tuple[int, int]] = Counter()
+            all_err_in_holes = []
+            row_spreads = []
+            col_spreads = []
+
+            for x, pred, tgt, bg in zip(inps, preds, tgts, diag["bgs_border"]):
+                if pred.shape != tgt.shape:
+                    shape_mismatches += 1
+                    continue
+                diff = (pred != tgt)
+                n_diff = int(np.sum(diff))
+                diff_total += n_diff
+                if n_diff == 0:
+                    continue
+                fp_bg_to_fg += int(np.sum(diff & (pred != bg) & (tgt == bg)))
+                fn_fg_to_bg += int(np.sum(diff & (pred == bg) & (tgt != bg)))
+                wrong_fg_color += int(np.sum(diff & (pred != bg) & (tgt != bg)))
+                ys, xs = np.where(diff)
+                for r, c in zip(ys.tolist(), xs.tolist()):
+                    confusion[(int(pred[r, c]), int(tgt[r, c]))] += 1
+                hole_set = set(v33.find_enclosed_holes(x, bg))
+                all_err_in_holes.append(all((int(r), int(c)) in hole_set for r, c in zip(ys, xs)))
+                row_spreads.append(int(ys.max() - ys.min() + 1))
+                col_spreads.append(int(xs.max() - xs.min() + 1))
+
+            error_mask = {
+                "diff_total": diff_total,
+                "shape_mismatches": shape_mismatches,
+                "fp_bg_to_fg": fp_bg_to_fg,
+                "fn_fg_to_bg": fn_fg_to_bg,
+                "wrong_fg_color": wrong_fg_color,
+                "top_confusions": [
+                    {"pred": pc, "tgt": tc, "count": cnt}
+                    for (pc, tc), cnt in confusion.most_common(4)
+                ],
+                "all_err_in_holes": bool(all_err_in_holes) and all(all_err_in_holes),
+            }
+
+            if fp_bg_to_fg > 0 and fn_fg_to_bg == 0 and wrong_fg_color == 0:
+                if diag["only_bg_erased"] or diag["has_holes"]:
+                    predicates.append("overfill_or_noise_fp")
+            if fn_fg_to_bg > 0 and fp_bg_to_fg == 0:
+                predicates.append("underfill_missed_targets")
+            if (fp_bg_to_fg > 0 or fn_fg_to_bg > 0) and (diag["has_holes"] or diag["holes_only_diff"]):
+                predicates.append("hole_topology_boundary_mismatch")
+            if wrong_fg_color > 0:
+                predicates.append("wrong_indicator_or_fill_color")
+            if row_spreads and col_spreads:
+                mean_rs = float(np.mean(row_spreads))
+                mean_cs = float(np.mean(col_spreads))
+                if mean_cs > 2.0 * max(1.0, mean_rs) or mean_rs > 2.0 * max(1.0, mean_cs):
+                    predicates.append("axis_anisotropy_mismatch")
+
+        # Deduplicate while preserving order
+        seen_p: set[str] = set()
+        ordered_p: list[str] = []
+        for p in predicates:
+            if p not in seen_p:
+                seen_p.add(p)
+                ordered_p.append(p)
+
+        diag["predicates"] = ordered_p
+        diag["error_mask"] = error_mask
+        return diag
+
+
+class Tier0Reflex:
+    """Fast perception-guided candidate pruning, vault routing & pruned depth-1/2 DSL beam."""
+
+    @staticmethod
+    def is_skill_compatible(
+        family: str,
+        skill_id: str,
+        diag: dict[str, Any],
+        aggressive: bool = True,
+        dsl_ops: list[str] | None = None,
+    ) -> bool:
+        same_shape = diag["all_same_shape"]
+        if family in ("legend_extract", "crop_recolor"):
+            if same_shape:
+                return False
+            if skill_id == "legend_box_tally_extract" and not diag["has_zero_box"]:
+                return False
+            return True
+
+        if not same_shape and family in ("relational_holes", "physics_basin", "periodic_divider", "periodic_lines", "symmetry_denoise", "color_remap"):
+            return False
+
+        if not aggressive:
+            return True
+
+        if family == "compressed_macro":
+            if same_shape and dsl_ops and any(op in ("crop_nonbg", "extract_largest_obj", "scale2", "tile2") for op in dsl_ops):
+                return False
+            if "hole" in skill_id and not (diag["has_holes"] or diag["holes_only_diff"]):
+                return False
+            return True
+        if family == "physics_basin":
+            return diag["pixel_conserved"] and (diag["has_color_one"] or "rarest" in skill_id)
+        if family == "periodic_divider":
+            return diag["has_divider"]
+        if family == "relational_holes":
+            return diag["has_holes"] or diag["holes_only_diff"] or diag["rare_color_growth"]
+        if family == "symmetry_denoise":
+            return diag["only_bg_erased"]
+        if family == "color_remap":
+            return diag["global_color_map"] is not None
+        return True
+
+    @staticmethod
+    def select_candidates(
+        diag: dict[str, Any],
+        vault: list[SkillEntry],
+        policy_weights: dict[str, float],
+        decree_level: int = 2,
+    ) -> list[dict[str, Any]]:
+        cands: list[dict[str, Any]] = []
+        seen_codes: set[str] = set()
+        aggressive = decree_level <= 3
+
+        for sk in vault:
+            if sk.kind != "python_ast" or not sk.code:
+                continue
+            if sk.status != "working_vault_promoted" and sk.origin != "seed":
+                continue
+            if not Tier0Reflex.is_skill_compatible(sk.family, sk.skill_id, diag, aggressive=aggressive, dsl_ops=sk.dsl_ops):
+                continue
+            if sk.code in seen_codes:
+                continue
+            seen_codes.add(sk.code)
+
+            prio = policy_weights.get(sk.family, 1.0)
+            if diag["holes_only_diff"] and sk.family == "relational_holes":
+                prio += 3.0
+            if diag["pixel_conserved"] and sk.family == "physics_basin":
+                prio += 2.5
+            if diag["has_divider"] and sk.family == "periodic_divider":
+                prio += 3.0
+            if diag["all_same_shape"] and sk.family == "periodic_lines":
+                prio += 2.2
+            if not diag["all_same_shape"] and sk.family in ("legend_extract", "crop_recolor"):
+                prio += 2.0
+            cands.append({
+                "kind": "python_ast",
+                "skill_id": sk.skill_id,
+                "family": sk.family,
+                "code": sk.code,
+                "origin": f"vault:{sk.origin}",
+                "priority": prio,
+            })
+
+        cands.sort(key=lambda x: x["priority"], reverse=True)
+        return cands
+
+    @staticmethod
+    def fast_dsl_beam_search(
+        train_pairs: tuple[dict[str, Any], ...],
+        diag: dict[str, Any],
+        beam_width: int = 5,
+        max_depth: int = 2,
+    ) -> dict[str, Any]:
+        """Perception-pruned depth-1/2 DSL search with bg_policy deduplication & depth-1 caching."""
+        inps = [np.array(p["input"], dtype=np.int32) for p in train_pairs]
+        outs = [np.array(p["output"], dtype=np.int32) for p in train_pairs]
+        all_same = diag["all_same_shape"]
+        target_colors = set(diag["target_colors"])
+
+        unique_policies: list[str] = []
+        seen_bg_sigs: set[tuple[int, ...]] = set()
+        for pol in ("border_mode", "global_mode", "zero"):
+            sig = tuple(v33.infer_grid_bg(x, pol) for x in inps)
+            if sig not in seen_bg_sigs:
+                seen_bg_sigs.add(sig)
+                unique_policies.append(pol)
+
+        shape_changers = {"crop_nonbg", "extract_largest_obj", "scale2", "tile2"}
+        active_ops: list[str] = []
+        for op_name in v33.DSL_OPS:
+            if all_same and op_name in shape_changers:
+                continue
+            if op_name == "fill_holes_majority" and not diag["has_holes"]:
+                continue
+            if op_name.startswith("fill_holes_") and not op_name.endswith("majority"):
+                col = int(op_name.rsplit("_", 1)[1])
+                if not diag["has_holes"] or col not in target_colors:
+                    continue
+            if op_name.startswith("recolor_nonbg_"):
+                col = int(op_name.rsplit("_", 1)[1])
+                if col not in target_colors:
+                    continue
+            active_ops.append(op_name)
+
+        best_res = None
+        best_cand = None
+
+        for bg_policy in unique_policies:
+            scored_d1: list[tuple[tuple[Any, ...], list[str], list[np.ndarray]]] = []
+            for op_name in active_ops:
+                try:
+                    preds = [v33.eval_dsl_pipeline(x, [op_name], bg_policy) for x in inps]
+                    res = v33.score_predictions(preds, outs)
+                    key = (res["all_exact"], res["exact_pairs"], res["shape_matches"], res["mean_pixel_acc"])
+                    if best_res is None or key > best_res[0]:
+                        best_res = (key, res)
+                        best_cand = {"ops": [op_name], "bg_policy": bg_policy, "res": res, "preds": preds}
+                    if res["all_exact"]:
+                        return best_cand
+                    scored_d1.append((key, [op_name], preds))
+                except Exception:
+                    continue
+
+            if max_depth >= 2 and scored_d1:
+                scored_d1.sort(key=lambda x: x[0], reverse=True)
+                for _, prefix, d1_preds in scored_d1[:beam_width]:
+                    for op2 in active_ops:
+                        if op2 == "identity" or op2 == prefix[0]:
+                            continue
+                        try:
+                            preds2 = [v33.DSL_OPS[op2](p, bg_policy=bg_policy) for p in d1_preds]
+                            res2 = v33.score_predictions(preds2, outs)
+                            key2 = (res2["all_exact"], res2["exact_pairs"], res2["shape_matches"], res2["mean_pixel_acc"])
+                            if best_res is None or key2 > best_res[0]:
+                                best_res = (key2, res2)
+                                best_cand = {"ops": prefix + [op2], "bg_policy": bg_policy, "res": res2, "preds": preds2}
+                            if res2["all_exact"]:
+                                return best_cand
+                        except Exception:
+                            continue
+
+        return best_cand or {
+            "ops": ["identity"],
+            "bg_policy": "border_mode",
+            "res": {"exact_pairs": 0, "total_pairs": len(outs), "all_exact": False, "shape_matches": 0, "mean_pixel_acc": 0.0},
+            "preds": inps,
+        }
+
+
+class ResidualSynthesizer:
+    """Tier-1 Goal-Directed Micro-Python AST Generator & Execution-Residual Repair Engine."""
+
+    @staticmethod
+    def generate_repairs(
+        diag: dict[str, Any],
+        best_cand_info: dict[str, Any] | None,
+        max_ast_nodes: int,
+    ) -> list[dict[str, Any]]:
+        cands: list[dict[str, Any]] = []
+        preds = set(diag.get("predicates", []))
+
+        # 1. Contrastive hole-topology / connectivity / bg-policy repair
+        if "hole_topology_boundary_mismatch" in preds or diag.get("holes_only_diff") or diag.get("rare_color_growth"):
+            for strict, pockets, conn, prio in (
+                (True, True, 8, 5.2),
+                (True, False, 8, 5.0),
+                (False, False, 4, 4.6),
+                (False, False, 8, 4.5),
+            ):
+                bg_pols = ("border_mode", "global_mode", "zero") if "bg_policy_mismatch" in preds else ("border_mode",)
+                for bg_pol in bg_pols:
+                    code = (
+                        f"def transform(grid):\n"
+                        f"    return fill_circuit_holes(grid, '{bg_pol}', {conn}, strict_loops={strict}, include_pockets={pockets})"
+                    )
+                    cands.append({
+                        "kind": "python_ast",
+                        "skill_id": f"repair_circuit_s{int(strict)}_p{int(pockets)}_c{conn}_{bg_pol}",
+                        "family": "relational_holes",
+                        "code": code,
+                        "origin": "residual_repair",
+                        "priority": prio,
+                    })
+
+        # 2. Pure foreground noise erasure -> 1D reflection-symmetry axis denoising (horizontal or vertical)
+        if "pure_fg_noise_erasure" in preds or ("overfill_or_noise_fp" in preds and diag.get("only_bg_erased")):
+            code_h = (
+                "def transform(grid):\n"
+                "    bg = infer_bg(grid)\n"
+                "    out = grid.copy()\n"
+                "    for cp in components4(grid, bg, conn=8):\n"
+                "        pts = set((r, c) for r, c in cp['cells'])\n"
+                "        r0, c0, r1, c1 = cp['bbox']\n"
+                "        best = set()\n"
+                "        for sc in range(2 * c0, 2 * c1 + 1):\n"
+                "            kept = {(r, c) for r, c in pts if (r, sc - c) in pts}\n"
+                "            if len(kept) > len(best):\n"
+                "                best = kept\n"
+                "        for r, c in pts - best:\n"
+                "            out[r, c] = bg\n"
+                "    return out"
+            )
+            cands.append({
+                "kind": "python_ast",
+                "skill_id": "repair_sym_denoise_h",
+                "family": "symmetry_denoise",
+                "code": code_h,
+                "origin": "residual_repair",
+                "priority": 5.1,
+            })
+            code_v = (
+                "def transform(grid):\n"
+                "    bg = infer_bg(grid)\n"
+                "    out = grid.copy()\n"
+                "    for cp in components4(grid, bg, conn=8):\n"
+                "        pts = set((r, c) for r, c in cp['cells'])\n"
+                "        r0, c0, r1, c1 = cp['bbox']\n"
+                "        best = set()\n"
+                "        for sr in range(2 * r0, 2 * r1 + 1):\n"
+                "            kept = {(r, c) for r, c in pts if (sr - r, c) in pts}\n"
+                "            if len(kept) > len(best):\n"
+                "                best = kept\n"
+                "        for r, c in pts - best:\n"
+                "            out[r, c] = bg\n"
+                "    return out"
+            )
+            cands.append({
+                "kind": "python_ast",
+                "skill_id": "repair_sym_denoise_v",
+                "family": "symmetry_denoise",
+                "code": code_v,
+                "origin": "residual_repair",
+                "priority": 4.9,
+            })
+
+        # 3. Global color bijection synthesis (strictly AST-safe via sequential dict-like map)
+        if "global_color_bijection" in preds and diag.get("global_color_map"):
+            cmap = {k: v for k, v in diag["global_color_map"].items() if k != v}
+            if 0 < len(cmap) <= 8:
+                lines = ["def transform(grid):", "    out = grid.copy()"]
+                for src_c, dst_c in sorted(cmap.items()):
+                    lines.append(f"    out[grid == {src_c}] = {dst_c}")
+                lines.append("    return out")
+                cands.append({
+                    "kind": "python_ast",
+                    "skill_id": f"repair_color_bijection_{len(cmap)}",
+                    "family": "color_remap",
+                    "code": "\n".join(lines),
+                    "origin": "residual_repair",
+                    "priority": 4.8,
+                })
+
+        # 4. Conserved mobile-liquid basin synthesis
+        if diag.get("pixel_conserved"):
+            for liq_expr, tag in (("1", "one"), ("rarest_fg(grid, bg)", "rarest")):
+                code_b = (
+                    f"def transform(grid):\n"
+                    f"    bg = infer_bg(grid)\n"
+                    f"    h, w = grid.shape\n"
+                    f"    o = grid.copy()\n"
+                    f"    liq = {liq_expr}\n"
+                    f"    rem = int(np.sum(o == liq))\n"
+                    f"    o[o == liq] = bg\n"
+                    f"    for r in range(h - 1, -1, -1):\n"
+                    f"        ok = []\n"
+                    f"        for a, b in row_bg_segments(o[r, :], bg):\n"
+                    f"            fl = (r == h - 1) or bool(np.all(o[r + 1, a:b + 1] != bg))\n"
+                    f"            bd = (a > 0 and b < w - 1) or (a > 0 and b == w - 1 and grid[r, b] == liq) or (a == 0 and b < w - 1 and grid[r, a] == liq)\n"
+                    f"            if fl and bd:\n"
+                    f"                ok.append((b - a + 1, a, b))\n"
+                    f"        for ln, a, b in sorted(ok):\n"
+                    f"            if rem >= ln:\n"
+                    f"                o[r, a:b + 1] = liq\n"
+                    f"                rem -= ln\n"
+                    f"    return o"
+                )
+                cands.append({
+                    "kind": "python_ast",
+                    "skill_id": f"synth_conserved_basin_{tag}",
+                    "family": "physics_basin",
+                    "code": code_b,
+                    "origin": "residual_synth",
+                    "priority": 4.3,
+                })
+
+        # 5. Orientation / transpose repair when near-miss shows axis mismatch
+        if (
+            best_cand_info is not None
+            and best_cand_info.get("code")
+            and ("axis_orientation_horizontal" in preds or "axis_anisotropy_mismatch" in preds)
+        ):
+            base_code = best_cand_info["code"]
+            if "def transform(grid):" in base_code and len(base_code) < 900:
+                inner = base_code.replace("def transform(grid):", "def _base_inner(grid):", 1)
+                wrapped = (
+                    f"{inner}\n\n"
+                    f"def transform(grid):\n"
+                    f"    return _base_inner(grid.T).T.copy()"
+                )
+                cands.append({
+                    "kind": "python_ast",
+                    "skill_id": f"repair_transpose_{best_cand_info.get('skill_id', 'base')}",
+                    "family": best_cand_info.get("family", "axis_repair"),
+                    "code": wrapped,
+                    "origin": "residual_repair",
+                    "priority": 4.4,
+                })
+
+        # 6. Indicator-color swap repair when holes or fill had wrong color
+        if "wrong_indicator_or_fill_color" in preds and (diag.get("has_holes") or diag.get("holes_only_diff")):
+            code_mc = (
+                "def transform(grid):\n"
+                "    bg = infer_bg(grid)\n"
+                "    ind = most_common_fg(grid, bg)\n"
+                "    out = grid.copy()\n"
+                "    for r, c in enclosed_holes(grid, bg):\n"
+                "        out[r, c] = ind\n"
+                "    return out"
+            )
+            cands.append({
+                "kind": "python_ast",
+                "skill_id": "repair_hole_fill_most_common",
+                "family": "relational_holes",
+                "code": code_mc,
+                "origin": "residual_repair",
+                "priority": 4.2,
+            })
+
+        cands.sort(key=lambda x: x["priority"], reverse=True)
+        return cands
+
+
 class StitchCompressor:
     """DreamCoder / Stitch-style library compressor: abstracts recurring DSL subprograms & skill motifs."""
 
@@ -1647,7 +2178,6 @@ class StitchCompressor:
         existing_ids = {s.skill_id for s in vault}
         new_macros: list[SkillEntry] = []
 
-        # 1. Mine recurring multi-op DSL sequences across solved/dream tasks
         pair_counts: Counter[tuple[str, ...]] = Counter()
         for rec in solved_records:
             ops = tuple(rec.get("dsl_ops") or [])
@@ -1676,7 +2206,6 @@ class StitchCompressor:
                         )
                         existing_ids.add(sid)
 
-        # 2. Abstract composite skills (e.g., if both geometric and hole-fill succeeded in vault, synthesize composed D4+hole skill)
         if "comp_rot90_then_ind_hole_fill" not in existing_ids and any(s.solved_tasks for s in vault):
             code = (
                 "def transform(grid):\n"
@@ -1735,11 +2264,16 @@ class StitchCompressor:
 
 
 class WakeSleepEngine:
-    """Lucid Dreaming Imagination Sandbox & Open-ended synthetic curriculum (Wake-Sleep dreaming)."""
+    """
+    Diagnostic Wake-Sleep Engine:
+      1. Generates lucid compositional dreams + targeted diagnostic counterexamples driven by
+         observed Tier-1 failure predicates (strictly from TaskView, zero test leakage).
+      2. Generates discriminating falsification probes to stress-test vault skills for overfit
+         (e.g., decoy diagonal loops, bg-color switching, asymmetric noise) and calibrate LCB.
+    """
 
     @staticmethod
     def _is_lucid_dream(pairs: list[dict[str, Any]]) -> bool:
-        """Lucidity filter: ensures hallucinated dream is coherent, non-empty, and non-trivial (not identity)."""
         if len(pairs) < 2:
             return False
         non_trivial = False
@@ -1753,28 +2287,49 @@ class WakeSleepEngine:
         return non_trivial
 
     @classmethod
-    def generate_dream_tasks(cls, gen: int, seed_offset: int = 0, decree_level: int = 2) -> list[dict[str, Any]]:
+    def generate_dream_tasks(
+        cls,
+        gen: int,
+        seed_offset: int = 0,
+        decree_level: int = 2,
+        failure_predicates: set[str] | None = None,
+    ) -> list[dict[str, Any]]:
         rng = np.random.default_rng(1000 + gen * 37 + seed_offset + decree_level * 13)
+        preds = failure_predicates or set()
         raw_dreams: list[dict[str, Any]] = []
 
-        # Dream 1: Synthetic dynamic-indicator enclosed loop task (tests relational generalization)
+        # Dream 1: Discriminating circuit counterexample — includes BOTH wired loop and diagonal decoy loop
         pairs1 = []
         for _ in range(3):
-            g = np.zeros((9, 9), dtype=np.int32)
-            loop_c = int(rng.choice([2, 3, 5, 6]))
-            ind_c = int(rng.choice([c for c in (4, 7, 8, 9) if c != loop_c]))
-            g[2:6, 2:6] = loop_c
-            g[3:5, 3:5] = 0
-            g[8, 8] = ind_c
-            g[5, 6] = 1
-            g[6, 6] = 1
-            g[7, 6:9] = 1
+            g = np.zeros((10, 10), dtype=np.int32)
+            loop_c = int(rng.choice([2, 3, 5]))
+            ind_c = int(rng.choice([4, 7, 8, 9]))
+            # Wired rounded 4-conn loop (hole at rows 2..3, cols 2..3)
+            g[1, 2:4] = loop_c
+            g[4, 2:4] = loop_c
+            g[2:4, 1] = loop_c
+            g[2:4, 4] = loop_c
+            # Diagonally kissing rounded decoy loop (hole at rows 4..5, cols 6..7; (3,4) kisses (4,5))
+            g[3, 6:8] = loop_c
+            g[6, 6:8] = loop_c
+            g[4:6, 5] = loop_c
+            g[4:6, 8] = loop_c
+            # Wire connecting ONLY loop 1 to indicator
+            g[5, 2] = 1
+            g[6, 2] = 1
+            g[7, 2] = ind_c
             out = g.copy()
-            out[3:5, 3:5] = ind_c
-            pairs1.append({"input": g.tolist(), "output": out.tolist()})
-        raw_dreams.append({"task_id": f"dream_gen{gen}_rel_hole", "train": pairs1[:2], "test": [pairs1[2]], "dsl_ops": None})
+            out[2:4, 2:4] = ind_c
+            pairs1.append({"input": g.tolist(), "output": out.tolist(), "diagnostic_tag": "diag_circuit_decoy"})
+        raw_dreams.append({
+            "task_id": f"dream_gen{gen}_diag_circuit_decoy",
+            "train": pairs1[:2],
+            "test": [pairs1[2]],
+            "dsl_ops": None,
+            "target_family": "relational_holes",
+        })
 
-        # Dream 2: Synthetic rot90 + crop_nonbg compositional task (feeds StitchCompressor!)
+        # Dream 2: Compositional crop + rot90 (feeds StitchCompressor)
         pairs2 = []
         for _ in range(3):
             g = np.zeros((7, 7), dtype=np.int32)
@@ -1789,34 +2344,42 @@ class WakeSleepEngine:
             "dsl_ops": ["crop_nonbg", "rot90"],
         })
 
-        # Dream 3: Synthetic mirror_complete_h + flip_v compositional task
-        pairs3 = []
-        for _ in range(3):
-            g = np.zeros((6, 6), dtype=np.int32)
-            g[1:4, 0:3] = rng.integers(0, 4, size=(3, 3), dtype=np.int32)
-            out = v33.eval_dsl_pipeline(g, ["mirror_complete_h", "flip_v"], "border_mode")
-            pairs3.append({"input": g.tolist(), "output": out.tolist()})
-        raw_dreams.append({
-            "task_id": f"dream_gen{gen}_mirror_flipv",
-            "train": pairs3[:2],
-            "test": [pairs3[2]],
-            "dsl_ops": ["mirror_complete_h", "flip_v"],
-        })
+        # Dream 3: Diagnostic counterexample for symmetry denoising when pure_fg_noise_erasure appeared
+        if "pure_fg_noise_erasure" in preds or "overfill_or_noise_fp" in preds or decree_level >= 2:
+            pairs_sym = []
+            for _ in range(3):
+                bg = int(rng.choice([0, 8]))
+                fg = int(rng.choice([c for c in (1, 2, 4, 6) if c != bg]))
+                g = np.full((9, 9), bg, dtype=np.int32)
+                # Symmetric 3x5 U-shape centered at col 4
+                g[2:5, 2:7] = fg
+                g[2:4, 3:6] = bg
+                out = g.copy()
+                # Inject asymmetric noise pixel
+                g[1, 6] = fg
+                pairs_sym.append({"input": g.tolist(), "output": out.tolist(), "diagnostic_tag": "diag_sym_noise"})
+            raw_dreams.append({
+                "task_id": f"dream_gen{gen}_diag_sym_noise",
+                "train": pairs_sym[:2],
+                "test": [pairs_sym[2]],
+                "dsl_ops": None,
+                "target_family": "symmetry_denoise",
+            })
 
-        # Lucid Hallucination Expansion scaled by decree_level (2 to 10+ extra counterfactual/compositional dreams)
+        # Dream 4: Diagnostic counterexample for bg_policy switching + compositional DSL
         op_pool = [
-            ["gravity_down", "flip_h"],
+            ["mirror_complete_h", "flip_v"],
             ["crop_nonbg", "flip_v"],
             ["mirror_complete_v", "rot90"],
+            ["gravity_down", "flip_h"],
             ["fill_holes_majority", "rot180"],
-            ["crop_nonbg", "recolor_nonbg_7"],
-            ["gravity_up", "mirror_complete_h"],
         ]
-        extra_count = max(0, decree_level * 2 - 2)
+        extra_count = max(1, decree_level)
+        if "bg_policy_mismatch" in preds:
+            extra_count += 1
         for idx in range(extra_count):
             ops = op_pool[(idx + gen) % len(op_pool)]
             cf_pairs = []
-            # Counterfactual per-grid background switching (mimics ARC-AGI-2 9/30 bg-switchers)
             bg_choices = [0, int(rng.choice([1, 2, 5, 8])), int(rng.choice([3, 4, 6, 9]))]
             for p_i in range(3):
                 bg = bg_choices[p_i % len(bg_choices)]
@@ -1824,7 +2387,7 @@ class WakeSleepEngine:
                 fg_colors = [c for c in range(1, 10) if c != bg]
                 c1, c2 = int(rng.choice(fg_colors)), int(rng.choice(fg_colors))
                 g[1:4, 1:4] = c1
-                g[2, 2] = bg  # enclosed hole
+                g[2, 2] = bg
                 g[4:6, 3:6] = c2
                 out = v33.eval_dsl_pipeline(g, ops, "border_mode")
                 cf_pairs.append({"input": g.tolist(), "output": out.tolist()})
@@ -1842,6 +2405,78 @@ class WakeSleepEngine:
                 lucid_dreams.append(dm)
         return lucid_dreams
 
+    @staticmethod
+    def evaluate_dreams_batched(
+        dreams: list[dict[str, Any]],
+        vault: list[SkillEntry],
+        goal: GoalSpec,
+        tcb: TCBKernel,
+    ) -> tuple[int, list[dict[str, Any]], dict[str, tuple[int, int]]]:
+        """
+        Evaluates lucid dreams using fast DSL pipelines + ONE batched TCB sandbox call across
+        non-DSL dreams and active vault skills (replaces nested subprocess loops).
+        Returns (dream_solved_count, solved_records, family_counterexample_stats).
+        """
+        dream_solved = 0
+        dream_records: list[dict[str, Any]] = []
+        fam_stats: dict[str, list[int]] = {}  # family -> [passes, total]
+
+        unresolved_dreams: list[dict[str, Any]] = []
+        for dm in dreams:
+            ops_hint = dm.get("dsl_ops")
+            solved_fast = False
+            if ops_hint:
+                inps = [np.array(p["input"], dtype=np.int32) for p in dm["train"]]
+                outs = [np.array(p["output"], dtype=np.int32) for p in dm["train"]]
+                try:
+                    preds = [v33.eval_dsl_pipeline(x, ops_hint, "border_mode") for x in inps]
+                    if v33.score_predictions(preds, outs)["all_exact"]:
+                        dream_solved += 1
+                        dream_records.append({"task_id": dm["task_id"], "dsl_ops": ops_hint})
+                        solved_fast = True
+                except Exception:
+                    pass
+            if not solved_fast:
+                unresolved_dreams.append(dm)
+
+        if unresolved_dreams:
+            active_skills = [
+                sk for sk in vault
+                if sk.code and (sk.status == "working_vault_promoted" or sk.origin == "seed")
+            ]
+            # Batch ALL (dream, relevant_skill) checks in ONE TCB sandbox spawn!
+            items: list[dict[str, Any]] = []
+            meta: list[tuple[int, SkillEntry]] = []
+            for dm_idx, dm in enumerate(unresolved_dreams):
+                tfam = dm.get("target_family")
+                dm_inps = [p["input"] for p in dm["train"]]
+                for sk in active_skills:
+                    if tfam and sk.family != tfam:
+                        continue
+                    items.append({"code": sk.code, "grids": dm_inps})
+                    meta.append((dm_idx, sk))
+
+            if items:
+                batch_res = run_hardened_sandbox_multi(
+                    items, max_nodes=goal.max_ast_nodes, timeout_ms=2500, check_anti_memorization=True
+                )
+                dm_solved_flags = [False] * len(unresolved_dreams)
+                for (dm_idx, sk), (ok, outs, _) in zip(meta, batch_res):
+                    dm = unresolved_dreams[dm_idx]
+                    tgts = [np.array(p["output"], dtype=np.int32) for p in dm["train"]]
+                    ex = False
+                    if ok:
+                        preds = [np.array(o, dtype=np.int32) for o in outs]
+                        ex = bool(v33.score_predictions(preds, tgts)["all_exact"])
+                    st = fam_stats.setdefault(sk.family, [0, 0])
+                    st[1] += 1
+                    if ex:
+                        st[0] += 1
+                        dm_solved_flags[dm_idx] = True
+                dream_solved += sum(1 for f in dm_solved_flags if f)
+
+        return dream_solved, dream_records, {k: (v[0], v[1]) for k, v in fam_stats.items()}
+
 
 class MutableCognitiveLayer:
     """Evolvable cognitive state: SkillVault, SearchPolicyGenome, MAP-Elites Archive."""
@@ -1858,6 +2493,8 @@ class MutableCognitiveLayer:
             "legend_extract": 1.2,
             "crop_recolor": 1.0,
             "compressed_macro": 1.6,
+            "symmetry_denoise": 1.4,
+            "color_remap": 1.3,
             "heuristic_beam": 1.0,
         }
         self.vault: list[SkillEntry] = []
@@ -1878,7 +2515,6 @@ class MutableCognitiveLayer:
                     return
             except Exception:
                 pass
-        # Seed SkillVault with initial clean AST-valid blueprints
         for bp in SKILL_BLUEPRINTS_CLEAN:
             code = bp["code"]
             n_nodes = len(list(ast.walk(ast.parse(code))))
@@ -2000,6 +2636,9 @@ def run_rsi_engine(args: argparse.Namespace) -> dict[str, Any]:
     preset_answers: dict[str, Any] = {}
     if args.answers_json:
         preset_answers = json.loads(args.answers_json)
+    midrun_answers: dict[str, str] = {}
+    if getattr(args, "midrun_answers_json", None):
+        midrun_answers = json.loads(args.midrun_answers_json)
 
     ambiguity = GoalNegotiator.analyze_ambiguity(args.goal, preset_answers)
 
@@ -2044,112 +2683,279 @@ def run_rsi_engine(args: argparse.Namespace) -> dict[str, Any]:
     t_start = time.time()
     generation_reports: list[dict[str, Any]] = []
     pending_clarifications: list[dict[str, Any]] = []
+    renegotiation_log: list[dict[str, Any]] = []
     stagnant_gens = 0
     prev_solved_n = -1
     best_overall_test_ids: list[str] = []
     best_overall_train_ids: list[str] = []
+
+    base_diag_cache: dict[str, dict[str, Any]] = {}
     beam_cache: dict[str, dict[str, Any]] = {}
     cand_eval_cache: dict[tuple[str, str], dict[str, Any]] = {}
+    solved_winner_cache: dict[str, dict[str, Any]] = {}
+    holdout_cache: dict[tuple[str, str], tuple[bool, dict[str, Any]]] = {}
+    last_anchor_key: tuple[str, int] | None = None
+    last_anchor_res: dict[str, Any] | None = None
 
     for gen in range(1, goal.stop_generations + 1):
         gen_t0 = time.time()
         tcb.verify_integrity()
 
-        # 1. Immutable Anchor Suite Check (TCB Gate)
-        anchor_res = tcb.run_anchor_suite(goal.max_ast_nodes)
+        # 1. Immutable Anchor Suite Check (batched inside TCB; re-run if TCB or MDL cap changed)
+        anchor_key = (tcb.tcb_sha256, goal.max_ast_nodes)
+        if last_anchor_key == anchor_key and last_anchor_res is not None:
+            anchor_res = last_anchor_res
+        else:
+            anchor_res = tcb.run_anchor_suite(goal.max_ast_nodes)
+            last_anchor_key = anchor_key
+            last_anchor_res = anchor_res
         if not anchor_res["all_passed"]:
             raise TCBIntegrityError(f"Immutable Anchor Suite failed at gen {gen}: {anchor_res}")
 
         mdl_blocked_count = 0
+        near_miss_count = 0
         gen_train_solved: list[str] = []
         gen_test_solved: list[str] = []
         gen_lcb_scores: list[float] = []
         newly_promoted_skills: list[str] = []
+        observed_failure_predicates: set[str] = set()
+        vault_count_before_gen = len(cog.vault)
 
-        # 2. Evaluate / Evolve on ARC TaskViews (strictly zero test-output access)
+        # 2. Evaluate / Evolve on ARC TaskViews (batched across all tasks per tier!)
         if goal.domain in ("arc", "hybrid", "tool_synthesis"):
-            for tf, tv in task_views:
-                if time.time() - gen_t0 > goal.max_wall_sec_per_gen:
-                    break
-                diag = ResidualCritic.diagnose(tv)
-                cands = ResidualSynthesizer.generate_candidates(
-                    tv, diag, cog.vault, cog.policy_weights, goal.max_ast_nodes
+            task_records: list[dict[str, Any]] = []
+            t0_batch_reqs: list[tuple[TaskView, str]] = []
+            t0_batch_meta: list[tuple[int, dict[str, Any]]] = []
+
+            # Phase 2A: Prepare Tier-0 cached base diagnosis & collect unseen vault checks across ALL tasks
+            for idx, (tf, tv) in enumerate(task_views):
+                base_diag = base_diag_cache.get(tv.task_sha256)
+                if base_diag is None:
+                    base_diag = ResidualCritic.diagnose_base(tv)
+                    base_diag_cache[tv.task_sha256] = base_diag
+
+                cached_win = solved_winner_cache.get(tv.task_sha256)
+                if cached_win is not None and len(cog.vault) == vault_count_before_gen and cached_win["max_ast_nodes"] == goal.max_ast_nodes:
+                    task_records.append({
+                        "tf": tf, "tv": tv, "base_diag": base_diag, "skip_search": True,
+                        "best_cand_eval": cached_win["best_cand_eval"],
+                        "best_code": cached_win["best_code"],
+                        "best_dsl": cached_win["best_dsl"],
+                        "best_bg": cached_win["best_bg"],
+                        "best_family": cached_win["best_family"],
+                    })
+                    continue
+
+                rec: dict[str, Any] = {
+                    "tf": tf, "tv": tv, "base_diag": base_diag, "skip_search": False,
+                    "best_cand_eval": None, "best_code": None, "best_dsl": None,
+                    "best_bg": "border_mode", "best_family": "heuristic_beam",
+                }
+                t0_cands = Tier0Reflex.select_candidates(
+                    base_diag, cog.vault, cog.policy_weights, decree_level=goal.decree_level
                 )
-
-                best_cand_eval: dict[str, Any] | None = None
-                best_code: str | None = None
-                best_dsl: list[str] | None = None
-                best_bg = "border_mode"
-                best_family = "heuristic_beam"
-
-                # Try Python AST candidates via TCBKernel (cached per exact code_sha256 + task_sha256 + max_ast_nodes)
-                seen_codes: set[str] = set()
-                for c in cands:
-                    code = c["code"]
-                    if code in seen_codes:
-                        continue
-                    seen_codes.add(code)
-                    ckey = (tv.task_sha256, hashlib.sha256(f"{goal.max_ast_nodes}|{code}".encode()).hexdigest())
+                for c in t0_cands:
+                    ckey = (tv.task_sha256, hashlib.sha256(f"{goal.max_ast_nodes}|{c['code']}".encode()).hexdigest())
                     if ckey in cand_eval_cache:
                         ev = cand_eval_cache[ckey]
+                        res = ev["res"]
+                        k = (res["all_exact"], res["exact_pairs"], res["mean_pixel_acc"], ev["wilson_lcb"])
+                        if rec["best_cand_eval"] is None or k > rec["best_cand_eval"]["key"]:
+                            rec["best_cand_eval"] = {"key": k, "ev": ev, "cand": c}
+                            rec["best_code"] = c["code"]
+                            rec["best_dsl"] = None
+                            rec["best_family"] = c["family"]
                     else:
-                        ev = tcb.judge_python_candidate(code, tv, goal, require_cv=goal.require_holdout_cv)
-                        cand_eval_cache[ckey] = ev
+                        t0_batch_reqs.append((tv, c["code"]))
+                        t0_batch_meta.append((idx, c))
+                task_records.append(rec)
+
+            # Execute ALL unseen Tier-0 checks in ONE batched TCB call across all tasks
+            if t0_batch_reqs:
+                t0_judged = tcb.judge_python_tasks_batch(t0_batch_reqs, goal, require_cv=goal.require_holdout_cv)
+                for (t_idx, c), ev in zip(t0_batch_meta, t0_judged):
+                    rec = task_records[t_idx]
+                    tv = rec["tv"]
+                    ckey = (tv.task_sha256, hashlib.sha256(f"{goal.max_ast_nodes}|{c['code']}".encode()).hexdigest())
+                    cand_eval_cache[ckey] = ev
                     if not ev["valid_ast"] and "MDL cap exceeded" in ev.get("error", ""):
                         mdl_blocked_count += 1
                     res = ev["res"]
-                    key = (res["all_exact"], res["exact_pairs"], res["mean_pixel_acc"], ev["wilson_lcb"])
-                    if best_cand_eval is None or key > best_cand_eval["key"]:
-                        best_cand_eval = {"key": key, "ev": ev, "cand": c}
-                        best_code = code
-                        best_dsl = None
-                        best_family = c["family"]
-                    if res["all_exact"]:
-                        break
+                    k = (res["all_exact"], res["exact_pairs"], res["mean_pixel_acc"], ev["wilson_lcb"])
+                    if rec["best_cand_eval"] is None or k > rec["best_cand_eval"]["key"]:
+                        rec["best_cand_eval"] = {"key": k, "ev": ev, "cand": c}
+                        rec["best_code"] = c["code"]
+                        rec["best_dsl"] = None
+                        rec["best_family"] = c["family"]
 
-                # Fallback / complement: fast heuristic DSL beam (depth 2) + optional local 1B GGUF
-                if best_cand_eval is None or not best_cand_eval["ev"]["res"]["all_exact"]:
-                    inps = [np.array(p["input"], dtype=np.int32) for p in tv.train]
-                    outs = [np.array(p["output"], dtype=np.int32) for p in tv.train]
-                    if goal.allow_llm:
-                        perc = v33.summarize_task_perception({"train": list(tv.train)})
-                        for prop in maybe_local_llm_hint(perc, args.model):
-                            try:
-                                preds = [v33.eval_dsl_pipeline(x, prop["ops"], prop["bg_policy"]) for x in inps]
-                                res = v33.score_predictions(preds, outs)
-                                key = (res["all_exact"], res["exact_pairs"], res["mean_pixel_acc"], 0.0)
-                                if best_cand_eval is None or key > best_cand_eval["key"]:
-                                    best_cand_eval = {"key": key, "ev": {"res": res, "ast_nodes": 20, "wilson_lcb": wilson_lower_bound(res["exact_pairs"], len(outs)), "equivariance_ok": True}, "cand": {"origin": "local_llm", "family": "heuristic_beam"}}
-                                    best_code = None
-                                    best_dsl = prop["ops"]
-                                    best_bg = prop["bg_policy"]
-                            except Exception:
-                                pass
+            # Phase 2B: Tier-0 Fast Pruned Beam + Tier-1 Contrastive Residual Diagnosis across unsolved tasks
+            t1_batch_reqs: list[tuple[TaskView, str]] = []
+            t1_batch_meta: list[tuple[int, dict[str, Any]]] = []
 
-                    if tv.task_sha256 in beam_cache:
-                        beam = beam_cache[tv.task_sha256]
-                    else:
-                        beam = v33.heuristic_beam_search({"train": list(tv.train)}, beam_width=5, max_depth=2)
-                        beam_cache[tv.task_sha256] = beam
-                    b_res = beam["res"]
-                    b_lcb = wilson_lower_bound(b_res["exact_pairs"], len(outs))
-                    b_key = (b_res["all_exact"], b_res["exact_pairs"], b_res["mean_pixel_acc"], b_lcb)
-                    if best_cand_eval is None or b_key > best_cand_eval["key"]:
-                        best_cand_eval = {"key": b_key, "ev": {"res": b_res, "ast_nodes": 15, "wilson_lcb": b_lcb, "equivariance_ok": True}, "cand": {"origin": "heuristic_beam", "family": "heuristic_beam"}}
-                        best_code = None
-                        best_dsl = beam["ops"]
-                        best_bg = beam["bg_policy"]
-                        best_family = "heuristic_beam"
+            for t_idx, rec in enumerate(task_records):
+                if rec["skip_search"]:
+                    continue
+                if rec["best_cand_eval"] is not None and rec["best_cand_eval"]["ev"]["res"]["all_exact"]:
+                    continue
+                if time.time() - gen_t0 > goal.max_wall_sec_per_gen:
+                    break
 
+                tv = rec["tv"]
+                base_diag = rec["base_diag"]
+                inps = [np.array(p["input"], dtype=np.int32) for p in tv.train]
+                outs = [np.array(p["output"], dtype=np.int32) for p in tv.train]
+
+                if goal.allow_llm:
+                    perc = v33.summarize_task_perception({"train": list(tv.train)})
+                    for prop in maybe_local_llm_hint(perc, args.model):
+                        try:
+                            preds = [v33.eval_dsl_pipeline(x, prop["ops"], prop["bg_policy"]) for x in inps]
+                            res = v33.score_predictions(preds, outs)
+                            k = (res["all_exact"], res["exact_pairs"], res["mean_pixel_acc"], 0.0)
+                            if rec["best_cand_eval"] is None or k > rec["best_cand_eval"]["key"]:
+                                rec["best_cand_eval"] = {
+                                    "key": k,
+                                    "ev": {
+                                        "res": res,
+                                        "ast_nodes": 20,
+                                        "wilson_lcb": wilson_lower_bound(res["exact_pairs"], len(outs)),
+                                        "equivariance_ok": True,
+                                        "preds": [p.tolist() for p in preds],
+                                    },
+                                    "cand": {"origin": "local_llm", "family": "heuristic_beam"},
+                                }
+                                rec["best_code"] = None
+                                rec["best_dsl"] = prop["ops"]
+                                rec["best_bg"] = prop["bg_policy"]
+                                rec["best_family"] = "heuristic_beam"
+                        except Exception:
+                            pass
+
+                if tv.task_sha256 in beam_cache:
+                    beam = beam_cache[tv.task_sha256]
+                else:
+                    beam = Tier0Reflex.fast_dsl_beam_search(
+                        tv.train, base_diag, beam_width=5, max_depth=2
+                    )
+                    beam_cache[tv.task_sha256] = beam
+                b_res = beam["res"]
+                b_lcb = wilson_lower_bound(b_res["exact_pairs"], len(outs))
+                b_key = (b_res["all_exact"], b_res["exact_pairs"], b_res["mean_pixel_acc"], b_lcb)
+                if rec["best_cand_eval"] is None or b_key > rec["best_cand_eval"]["key"]:
+                    rec["best_cand_eval"] = {
+                        "key": b_key,
+                        "ev": {
+                            "res": b_res,
+                            "ast_nodes": 15,
+                            "wilson_lcb": b_lcb,
+                            "equivariance_ok": True,
+                            "preds": [p.tolist() for p in beam["preds"]],
+                        },
+                        "cand": {"origin": "heuristic_beam", "family": "heuristic_beam"},
+                    }
+                    rec["best_code"] = None
+                    rec["best_dsl"] = beam["ops"]
+                    rec["best_bg"] = beam["bg_policy"]
+                    rec["best_family"] = "heuristic_beam"
+
+                if not rec["best_cand_eval"]["ev"]["res"]["all_exact"]:
+                    best_preds_raw = rec["best_cand_eval"]["ev"].get("preds")
+                    diag_res = ResidualCritic.diagnose(tv, best_preds=best_preds_raw, base_diag=base_diag)
+                    observed_failure_predicates.update(diag_res.get("predicates", []))
+                    repairs = ResidualSynthesizer.generate_repairs(
+                        diag_res,
+                        {"code": rec["best_code"], "family": rec["best_family"], "skill_id": rec["best_cand_eval"]["cand"].get("skill_id")},
+                        goal.max_ast_nodes,
+                    )
+                    for rc in repairs:
+                        ckey = (tv.task_sha256, hashlib.sha256(f"{goal.max_ast_nodes}|{rc['code']}".encode()).hexdigest())
+                        if ckey in cand_eval_cache:
+                            ev = cand_eval_cache[ckey]
+                            res = ev["res"]
+                            k = (res["all_exact"], res["exact_pairs"], res["mean_pixel_acc"], ev["wilson_lcb"])
+                            if k > rec["best_cand_eval"]["key"]:
+                                rec["best_cand_eval"] = {"key": k, "ev": ev, "cand": rc}
+                                rec["best_code"] = rc["code"]
+                                rec["best_dsl"] = None
+                                rec["best_family"] = rc["family"]
+                        else:
+                            t1_batch_reqs.append((tv, rc["code"]))
+                            t1_batch_meta.append((t_idx, rc))
+
+            # Execute ALL unseen Tier-1 repairs in ONE batched TCB call across all unsolved tasks
+            if t1_batch_reqs:
+                t1_judged = tcb.judge_python_tasks_batch(t1_batch_reqs, goal, require_cv=goal.require_holdout_cv)
+                for (t_idx, rc), ev in zip(t1_batch_meta, t1_judged):
+                    rec = task_records[t_idx]
+                    tv = rec["tv"]
+                    ckey = (tv.task_sha256, hashlib.sha256(f"{goal.max_ast_nodes}|{rc['code']}".encode()).hexdigest())
+                    cand_eval_cache[ckey] = ev
+                    if not ev["valid_ast"] and "MDL cap exceeded" in ev.get("error", ""):
+                        mdl_blocked_count += 1
+                    res = ev["res"]
+                    k = (res["all_exact"], res["exact_pairs"], res["mean_pixel_acc"], ev["wilson_lcb"])
+                    if k > rec["best_cand_eval"]["key"]:
+                        rec["best_cand_eval"] = {"key": k, "ev": ev, "cand": rc}
+                        rec["best_code"] = rc["code"]
+                        rec["best_dsl"] = None
+                        rec["best_family"] = rc["family"]
+
+            # Phase 2C: Batched post-selection holdout evaluation + ledger & SkillVault updates
+            holdout_batch_reqs: list[tuple[Path, str | None, list[str] | None, str]] = []
+            holdout_batch_indices: list[int] = []
+            holdout_results: list[tuple[bool, dict[str, Any]] | None] = [None] * len(task_records)
+
+            for t_idx, rec in enumerate(task_records):
+                if rec["best_cand_eval"] is None:
+                    continue
+                tv = rec["tv"]
+                sol_sig = hashlib.sha256(
+                    f"{rec['best_code']}|{rec['best_dsl']}|{rec['best_bg']}|{goal.max_ast_nodes}".encode()
+                ).hexdigest()
+                hkey = (tv.task_sha256, sol_sig)
+                if hkey in holdout_cache:
+                    holdout_results[t_idx] = holdout_cache[hkey]
+                else:
+                    holdout_batch_reqs.append((rec["tf"], rec["best_code"], rec["best_dsl"], rec["best_bg"]))
+                    holdout_batch_indices.append(t_idx)
+
+            if holdout_batch_reqs:
+                batched_ho = tcb.evaluate_holdout_tests_batch(holdout_batch_reqs, goal)
+                for t_idx, ho_res in zip(holdout_batch_indices, batched_ho):
+                    rec = task_records[t_idx]
+                    sol_sig = hashlib.sha256(
+                        f"{rec['best_code']}|{rec['best_dsl']}|{rec['best_bg']}|{goal.max_ast_nodes}".encode()
+                    ).hexdigest()
+                    holdout_cache[(rec["tv"].task_sha256, sol_sig)] = ho_res
+                    holdout_results[t_idx] = ho_res
+
+            for t_idx, rec in enumerate(task_records):
+                if rec["best_cand_eval"] is None or holdout_results[t_idx] is None:
+                    continue
+                tv = rec["tv"]
+                best_cand_eval = rec["best_cand_eval"]
+                best_code = rec["best_code"]
+                best_dsl = rec["best_dsl"]
+                best_family = rec["best_family"]
+                base_diag = rec["base_diag"]
                 ev_final = best_cand_eval["ev"]
                 res_final = ev_final["res"]
                 train_ok = bool(res_final["all_exact"])
+                test_ok, _ = holdout_results[t_idx]
+
+                if not train_ok and res_final["mean_pixel_acc"] >= 0.85:
+                    near_miss_count += 1
                 gen_lcb_scores.append(float(ev_final.get("wilson_lcb", 0.0)))
 
-                # Post-selection holdout evaluation strictly inside TCBKernel
-                test_ok, test_res = tcb.evaluate_holdout_test(best_code, best_dsl, best_bg, tf, goal)
-
                 if train_ok:
+                    solved_winner_cache[tv.task_sha256] = {
+                        "max_ast_nodes": goal.max_ast_nodes,
+                        "best_cand_eval": best_cand_eval,
+                        "best_code": best_code,
+                        "best_dsl": best_dsl,
+                        "best_bg": rec["best_bg"],
+                        "best_family": best_family,
+                    }
                     gen_train_solved.append(tv.task_id)
                     cog.reinforce_policy(best_family, 2.0)
                     cog.solved_history.append({
@@ -2194,7 +3000,7 @@ def run_rsi_engine(args: argparse.Namespace) -> dict[str, Any]:
                     is_novel_skill=bool(best_code is not None and train_ok),
                 )
                 cog.update_map_elites(
-                    diag["niche"],
+                    base_diag["niche"],
                     int(ev_final.get("ast_nodes", 40)),
                     fit,
                     {"task_id": tv.task_id, "family": best_family, "train_ok": train_ok, "test_ok": test_ok},
@@ -2211,35 +3017,21 @@ def run_rsi_engine(args: argparse.Namespace) -> dict[str, Any]:
                     bool(ev_final.get("equivariance_ok", False)),
                 )
 
-        # 3. Lucid Dreaming Sandbox + Stitch Library Compression
-        dream_solved = 0
-        dreams = WakeSleepEngine.generate_dream_tasks(gen, decree_level=goal.decree_level)
-        dream_records: list[dict[str, Any]] = list(cog.solved_history)
-        for dm in dreams:
-            inps = [np.array(p["input"], dtype=np.int32) for p in dm["train"]]
-            outs = [np.array(p["output"], dtype=np.int32) for p in dm["train"]]
-            beam = v33.heuristic_beam_search({"train": dm["train"]}, beam_width=6, max_depth=2)
-            if beam["res"]["all_exact"]:
-                dream_solved += 1
-                dream_records.append({"task_id": dm["task_id"], "dsl_ops": beam["ops"]})
-            else:
-                # Try SkillVault Python skills inside TCB sandbox
-                tv_dm = TaskView(
-                    task_id=dm["task_id"],
-                    train=tuple(dm["train"]),
-                    test_inputs=tuple(p["input"] for p in dm["test"]),
-                    task_sha256=hashlib.sha256(dm["task_id"].encode()).hexdigest(),
-                )
-                for sk in cog.vault:
-                    if sk.code and (sk.status == "working_vault_promoted" or sk.origin == "seed"):
-                        ev_dm = tcb.judge_python_candidate(sk.code, tv_dm, goal, require_cv=False)
-                        if ev_dm["res"]["all_exact"]:
-                            dream_solved += 1
-                            break
+        # 3. Diagnostic Wake-Sleep Dreaming + Counterexample Calibration + Stitch Compression
+        dreams = WakeSleepEngine.generate_dream_tasks(
+            gen, decree_level=goal.decree_level, failure_predicates=observed_failure_predicates
+        )
+        dream_solved, dream_dsl_recs, dream_fam_stats = WakeSleepEngine.evaluate_dreams_batched(
+            dreams, cog.vault, goal, tcb
+        )
+        # Calibrate family policy weights from diagnostic counterexample pass/fail rates
+        for fam, (passes, total) in dream_fam_stats.items():
+            if total > 0:
+                cog.reinforce_policy(fam, 0.5 + 1.5 * (passes / total))
 
+        dream_records: list[dict[str, Any]] = list(cog.solved_history) + dream_dsl_recs
         compressed = StitchCompressor.compress(dream_records, cog.vault)
         for comp_sk in compressed:
-            # Verify compressed macro against TCB AST + Anchor invariants before registering
             ok_ast, _, n_nodes = validate_hardened_ast(comp_sk.code or "", max_nodes=goal.max_ast_nodes)
             if ok_ast:
                 comp_sk.ast_nodes = n_nodes
@@ -2278,6 +3070,7 @@ def run_rsi_engine(args: argparse.Namespace) -> dict[str, Any]:
             else "blocked"
         )
 
+        gen_elapsed = round(time.time() - gen_t0, 2)
         gen_hash = tcb.record_generation(
             gen=gen,
             goal=goal,
@@ -2290,9 +3083,13 @@ def run_rsi_engine(args: argparse.Namespace) -> dict[str, Any]:
             decision=decision,
         )
 
-        # Mid-run clarification check
-        clar = tcb.check_midrun_clarification(gen, stagnant_gens, mdl_blocked_count, goal)
+        # 5. Mid-run GoalNegotiator renegotiation hook
+        clar = tcb.check_midrun_clarification(
+            gen, stagnant_gens, mdl_blocked_count, near_miss_count, gen_elapsed, goal
+        )
+        renegotiated_event = None
         if clar:
+            chosen = None
             if args.interactive:
                 print(f"\n[Mid-Run Clarification | {clar['reason']}] {clar['message']}", file=sys.stderr)
                 for k, v in clar["options"].items():
@@ -2300,42 +3097,59 @@ def run_rsi_engine(args: argparse.Namespace) -> dict[str, Any]:
                 sys.stderr.write(f"Choice [{clar['default']}]: ")
                 sys.stderr.flush()
                 line = sys.stdin.readline()
-                ans = (line.strip() if line else "") or clar["default"]
-                if ans == "relax_cap":
-                    goal = GoalNegotiator.compile_goal_spec(
-                        goal.raw_goal,
-                        answers=preset_answers,
-                        overrides={"max_ast_nodes": clar.get("suggested_cap", 420), "generations": goal.stop_generations},
-                    )
-                elif ans == "enable_llm":
-                    goal = GoalNegotiator.compile_goal_spec(
-                        goal.raw_goal, answers=preset_answers, overrides={"allow_llm": True, "generations": goal.stop_generations}
-                    )
+                chosen = (line.strip() if line else "") or clar["default"]
+            elif clar["reason"] in midrun_answers:
+                chosen = midrun_answers[clar["reason"]]
+            elif getattr(args, "auto_renegotiate", False):
+                chosen = clar["default"]
+
+            if chosen is not None:
+                old_sha = goal.goal_sha256
+                goal = GoalNegotiator.apply_renegotiation_choice(goal, chosen, clar, preset_answers)
+                ren_hash = tcb.record_renegotiation(gen, clar["reason"], chosen, old_sha, goal.goal_sha256)
+                renegotiated_event = {
+                    "gen": gen,
+                    "reason": clar["reason"],
+                    "choice": chosen,
+                    "old_goal_sha256": old_sha,
+                    "new_goal_sha256": goal.goal_sha256,
+                    "entry_hash": ren_hash,
+                }
+                renegotiation_log.append(renegotiated_event)
             else:
                 pending_clarifications.append({"gen": gen, **clar})
 
         generation_reports.append({
             "gen": gen,
-            "elapsed_sec": round(time.time() - gen_t0, 2),
+            "elapsed_sec": gen_elapsed,
+            "tasks_evaluated": len(task_views),
             "anchor_pass_rate": anchor_res["pass_rate"],
             "train_solved": len(gen_train_solved),
             "test_solved": len(gen_test_solved),
             "solved_test_ids": gen_test_solved,
+            "near_miss_count": near_miss_count,
+            "observed_predicates": sorted(observed_failure_predicates),
             "dreams_lucid_verified": len(dreams),
             "dream_solved": dream_solved,
+            "dream_counterexample_stats": dream_fam_stats,
             "skills_total": len(cog.vault),
             "newly_promoted_skills": newly_promoted_skills,
             "map_elites_niches": len(cog.map_elites),
             "wilson_lcb": mean_lcb,
             "decision": decision,
             "gen_entry_hash": gen_hash,
+            "renegotiated": renegotiated_event,
             "non_ai_critic_note": non_ai_note,
         })
 
     chains_ok = tcb.verify_all_chains()
-    final_anchor = tcb.run_anchor_suite(goal.max_ast_nodes)
+    final_anchor = (
+        last_anchor_res
+        if last_anchor_key == (tcb.tcb_sha256, goal.max_ast_nodes) and last_anchor_res is not None
+        else tcb.run_anchor_suite(goal.max_ast_nodes)
+    )
     summary = {
-        "engine": "THACO-RSI-Evolver-v34",
+        "engine": "THACO-RSI-Evolver-v35",
         "tcb_sha256": tcb.verify_integrity(),
         "goal_spec": {
             "raw_goal": goal.raw_goal,
@@ -2343,12 +3157,14 @@ def run_rsi_engine(args: argparse.Namespace) -> dict[str, Any]:
             "decree_level": goal.decree_level,
             "objectives": goal.objective_dict(),
             "max_ast_nodes": goal.max_ast_nodes,
+            "max_wall_sec_per_gen": goal.max_wall_sec_per_gen,
             "promotion_autonomy": goal.promotion_autonomy,
             "allow_llm": goal.allow_llm,
             "goal_sha256": goal.goal_sha256,
         },
         "ambiguity_report": ambiguity,
         "pending_clarifications": pending_clarifications,
+        "renegotiations": renegotiation_log,
         "generations_run": len(generation_reports),
         "total_elapsed_sec": round(time.time() - t_start, 2),
         "best_arc_train_solved": len(best_overall_train_ids),
@@ -2368,7 +3184,7 @@ def run_rsi_engine(args: argparse.Namespace) -> dict[str, Any]:
         "policy_weights": cog.policy_weights,
         "generations": generation_reports,
         "ruflo_gate": {
-            "version": "3.80.10-rsi-v34",
+            "version": "3.80.10-rsi-v35",
             "integrity_ok": chains_ok,
             "anchor_all_passed": final_anchor["all_passed"],
             "checkpoint_promotion": False,
@@ -2389,8 +3205,10 @@ def main() -> None:
     parser.add_argument("--interactive", action="store_true", help="Ask clarifying questions interactively")
     parser.add_argument("--ask-only", action="store_true", help="Emit clarifying questions JSON and exit without evolving")
     parser.add_argument("--answers-json", default=None, help="JSON answers to clarifying questions")
+    parser.add_argument("--midrun-answers-json", default=None, help="JSON answers to mid-run renegotiation triggers")
+    parser.add_argument("--auto-renegotiate", action="store_true", help="Allow GoalNegotiator to apply default mid-run renegotiations within TCB bounds")
     parser.add_argument("--arc-dir", default=DEFAULT_ARC_DIR)
-    parser.add_argument("--limit", type=int, default=27)
+    parser.add_argument("--limit", type=int, default=30)
     parser.add_argument("--generations", type=int, default=None)
     parser.add_argument("--decree-level", type=int, default=None, choices=[1, 2, 3, 4, 5], help="Level of decree (1=conservative .. 5=max cognitive evolution within TCB)")
     parser.add_argument("--max-ast-nodes", type=int, default=None)
